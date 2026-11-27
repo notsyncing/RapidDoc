@@ -5,26 +5,29 @@ from loguru import logger
 from .model_list import AtomicModel
 from ...model.custom import CustomBaseModel
 from ...model.layout.rapid_layout import RapidLayoutModel
+from ...model.layout.rapid_layout_self import EngineType as LayoutEngineType
 from ...model.formula.rapid_formula_model import RapidFormulaModel
 from ...model.ocr.rapid_ocr import RapidOcrModel
 from ...model.orientation.rapid_orientation_model import RapidOrientationModel
 from ...model.table.rapid_table import RapidTableModel
 from ...model.docvortex_adapter import use_docvortex_table_rules, use_docvortex_ocr_table_rules
+from ...model.table.rapid_table_self import EngineType as TableEngineType
 from ...utils.hash_utils import make_hashable
+from rapid_doc.utils.gpu_lock import serialized
 
 def table_model_init(lang=None, ocr_config=None, table_config=None):
     ocr_config_clean = None
     if ocr_config is not None:
         ocr_config_clean = copy.deepcopy(ocr_config)
         ocr_config_clean.pop("custom_model", None)
+    # Reuse the process-wide OCR engine instead of compiling a second
+    # table-specific OCR model. A second GPU OCR engine competes for the same
+    # OpenVINO GPU context and was the main source of post-table instability.
     atom_model_manager = AtomModelSingleton()
     ocr_engine = atom_model_manager.get_atom_model(
         atom_model_name=AtomicModel.OCR,
-        det_db_box_thresh=0.5,
-        det_db_unclip_ratio=1.6,
         lang=lang,
         ocr_config=ocr_config_clean,
-        enable_merge_det_boxes=False
     )
     table_model = RapidTableModel(ocr_engine, table_config)
     return table_model
@@ -64,6 +67,7 @@ class AtomModelSingleton:
             cls._instance = super().__new__(cls)
         return cls._instance
 
+    @serialized
     def get_atom_model(self, atom_model_name: str, **kwargs):
         if atom_model_name in [AtomicModel.Layout]:
             key = (atom_model_name, make_hashable(kwargs.get('layout_config', None)))
@@ -138,10 +142,43 @@ class MineruPipelineModel:
         self.ocr_config = kwargs.get('ocr_config')
         self.formula_config = kwargs.get('formula_config')
         self.apply_formula = self.formula_config.get('enable', True)
-        self.table_config = kwargs.get('table_config')
-        self.apply_table = self.table_config.get('enable', True)
+        self.table_config = kwargs.get('table_config') or {}
+        self.apply_table = self.table_config.pop('enable', True)
         self.lang = kwargs.get('lang', None)
         self.device = kwargs.get('device', 'cpu')
+
+        if self.device == 'openvino_gpu':
+            if not self.layout_config:
+                self.layout_config = {}
+            if 'engine_type' not in self.layout_config:
+                self.layout_config['engine_type'] = LayoutEngineType.OPENVINO
+            layout_cfg = self.layout_config.setdefault('engine_cfg', {})
+            if 'device' not in layout_cfg:
+                layout_cfg['device'] = 'GPU'
+            layout_cfg.setdefault('performance_hint', 'THROUGHPUT')
+            layout_cfg.setdefault('performance_num_requests', 4)
+
+            if not self.table_config:
+                self.table_config = {}
+            if 'engine_type' not in self.table_config:
+                self.table_config['engine_type'] = TableEngineType.OPENVINO
+            table_cfg = self.table_config.setdefault('engine_cfg', {})
+            if 'device' not in table_cfg:
+                table_cfg['device'] = 'GPU'
+            table_cfg.setdefault('performance_hint', 'THROUGHPUT')
+            table_cfg.setdefault('performance_num_requests', 4)
+
+            # Persistent GPU blob caching is opt-in.  A stale/interrupted cache
+            # blob makes the plugin return empty OCR detections without an
+            # error; the in-memory shape cache keeps runtime performance.
+            from ...utils.openvino_core import get_gpu_cache_dir
+            cache_dir = get_gpu_cache_dir()
+            if cache_dir:
+                import os
+                os.makedirs(cache_dir, exist_ok=True)
+                layout_cfg.setdefault('cache_dir', cache_dir)
+                table_cfg.setdefault('cache_dir', cache_dir)
+
         logger.info(
             'DocAnalysis init, this may take some times......'
         )

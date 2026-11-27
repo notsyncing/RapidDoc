@@ -16,6 +16,7 @@ import numpy as np
 from typing import Any, Dict, List, Tuple, Optional
 from ...inference_engine.base import get_engine
 from ...utils.typings import EngineType
+from rapid_doc.utils.openvino_shapes import unet_bucket_shape
 
 import copy
 import math
@@ -43,19 +44,41 @@ class TSRUnetStructurer:
         self.std = np.array([58.395, 57.12, 57.375], dtype=np.float32)
         self.inp_height = 1024
         self.inp_width = 1024
+        self._gpu_input = (
+            str(cfg.get("engine_cfg", {}).get("device", "")).upper() == "GPU"
+        )
 
-        if cfg["engine_type"] is None:
+        if isinstance(cfg["engine_type"], str):
+            cfg["engine_type"] = EngineType(cfg["engine_type"])
+        elif cfg["engine_type"] is None:
             cfg["engine_type"] = EngineType.ONNXRUNTIME
 
         self.session = get_engine(cfg["engine_type"])(cfg)
         self.cfg = cfg
 
     def __call__(
-        self, img: np.ndarray, **kwargs
+        self, img, **kwargs
     ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        if isinstance(img, list):
+            return self._batch_call(img, **kwargs)
         img_info = self.preprocess(img)
         pred = self.infer(img_info)
         polygons, rotated_polygons = self.postprocess(img, pred, **kwargs)
+        return self._finalize_polygons(polygons, rotated_polygons)
+
+    def _batch_call(
+        self, imgs: List[np.ndarray], **kwargs
+    ) -> List[Tuple[Optional[np.ndarray], Optional[np.ndarray]]]:
+        results = []
+        for img in imgs:
+            img_info = self.preprocess(img)
+            pred = self.infer(img_info)
+            polygons, rotated_polygons = self.postprocess(img, pred, **kwargs)
+            results.append(self._finalize_polygons(polygons, rotated_polygons))
+        return results
+
+    @staticmethod
+    def _finalize_polygons(polygons, rotated_polygons):
         if polygons.size == 0:
             return None, None
         polygons = polygons.reshape(polygons.shape[0], 4, 2)
@@ -78,7 +101,19 @@ class TSRUnetStructurer:
 
     def preprocess(self, img) -> Dict[str, Any]:
         scale = (self.inp_height, self.inp_width)
+        # UNET has a dynamic spatial input.  On the GPU plugin every distinct
+        # aspect ratio used to trigger an asynchronous kernel compile; the
+        # static-shape runner needs a concrete shape.  Keep the long side at
+        # 1024 and bucket only the short side, so a 1024x585 table runs at
+        # 1024x640 instead of 1024x1024.  The prediction is cropped back to
+        # the valid area afterwards.
         img, _, _ = resize_img(img, scale, True)
+        valid_h, valid_w = img.shape[:2]
+        if self._gpu_input:
+            bucket_h, bucket_w = unet_bucket_shape(valid_h, valid_w)
+            padded = np.zeros((bucket_h, bucket_w, 3), dtype=np.uint8)
+            padded[:valid_h, :valid_w] = img
+            img = padded
         img = img.copy().astype(np.float32)
         assert img.dtype != np.uint8
         mean = np.float64(self.mean.reshape(1, -1))
@@ -88,12 +123,15 @@ class TSRUnetStructurer:
         cv2.multiply(img, stdinv, img)  # inplace
         img = img.transpose(2, 0, 1)
         images = img[None, :]
-        return {"img": images}
+        return {"img": images, "valid_h": valid_h, "valid_w": valid_w}
 
     def infer(self, input):
-        # result = self.session(input["img"][None, ...])[0][0]
         result = self.session(input["img"])[0][0]
         result = result[0].astype(np.uint8)
+        valid_h = input.get("valid_h")
+        valid_w = input.get("valid_w")
+        if valid_h and valid_w:
+            result = result[:valid_h, :valid_w]
         return result
 
     def postprocess(self, img, pred, **kwargs):

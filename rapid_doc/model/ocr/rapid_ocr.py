@@ -23,6 +23,10 @@ from rapidocr.ch_ppocr_rec import TextRecInput, TextRecOutput
 from tqdm import tqdm
 
 from rapid_doc.utils.config_reader import get_device
+from rapid_doc.utils.model_utils import check_openvino
+from rapid_doc.utils.openvino_shapes import (
+    OCR_REC_BATCH, OCR_REC_MAX_WH_RATIO, det_canvas_size, pad_det_to_canvas,
+)
 from rapid_doc.utils.ocr_utils import check_img, preprocess_image, sorted_boxes, merge_det_boxes, update_det_boxes, get_rotate_crop_image
 from rapidocr.inference_engine.base import InferSession
 from importlib.metadata import version
@@ -51,6 +55,7 @@ class RapidOcrModel(object):
         self.enable_merge_det_boxes = enable_merge_det_boxes
         self.is_seal = is_seal
         device = get_device()
+        self._openvino_gpu = device == 'openvino_gpu'
         # 默认配置
         default_params = {
             "Global.use_cls": False,
@@ -74,10 +79,25 @@ class RapidOcrModel(object):
 
         # 获取用户传入的 engine_type
         engine_type = ocr_config.get('engine_type') if ocr_config else None
+        # sycl-infer is an in-process ONNX executor, not one of rapidocr's
+        # engine enums.  RapidOCR still resolves the model paths and the
+        # character dict; the det/rec sessions are replaced after it builds
+        # them.
+        sycl_engine = str(engine_type).lower().replace("-", "_") in ("sycl_infer", "sycl_infer_onnx")
+        sycl_device = (ocr_config or {}).get("sycl_device", "GPU")
         rapid_doc_dir = Path(os.path.abspath(__file__)).parent.parent.parent
-        if device.startswith('cpu') and not engine_type:
-            default_params["Det.engine_type"] = EngineType.ONNXRUNTIME
-            default_params["Rec.engine_type"] = EngineType.ONNXRUNTIME
+        # CPU 上优先使用 OpenVINO（如果可用且用户未指定 engine_type）
+        if device.startswith('cpu') and check_openvino() and not engine_type:
+            default_params["Det.engine_type"] = EngineType.OPENVINO
+            default_params["Rec.engine_type"] = EngineType.OPENVINO
+        # OpenVINO GPU 自动路径（当 MINERU_DEVICE_MODE=openvino_gpu 时）
+        if device == 'openvino_gpu' and check_openvino(target_device="GPU") and not engine_type:
+            default_params["Det.engine_type"] = EngineType.OPENVINO
+            default_params["Rec.engine_type"] = EngineType.OPENVINO
+            default_params["Det.device"] = "GPU"
+            default_params["Rec.device"] = "GPU"
+            default_params["Cls.engine_type"] = EngineType.OPENVINO
+            default_params["Cls.device"] = "GPU"
         if engine_type == EngineType.TORCH:
             default_params["Det.engine_type"] = EngineType.TORCH
             default_params["Rec.engine_type"] = EngineType.TORCH
@@ -85,6 +105,10 @@ class RapidOcrModel(object):
         # 如果传入了 ocr_config，则覆盖参数
         if ocr_config is not None:
             for key, value in ocr_config.items():
+                # The sycl_* keys and engine_type are RapidDoc's routing
+                # controls, not rapidocr parameters.
+                if key.startswith("sycl_") or key == "engine_type":
+                    continue
                 default_params[key] = value
 
         if device.startswith('cuda'):
@@ -134,8 +158,9 @@ class RapidOcrModel(object):
             if not default_params.get("Rec.model_path"):
                 v6_rec_small_path = os.path.join(rapid_doc_dir, 'resources', 'PP-OCRv6_rec_small.safetensors')
                 default_params["Rec.model_path"] = v6_rec_small_path
-                v6_dict_path = os.path.join(rapid_doc_dir, 'resources', 'ppocrv6_dict.txt')
-                default_params["Rec.rec_keys_path"] = v6_dict_path
+        if not default_params.get("Rec.rec_keys_path"):
+            v6_dict_path = os.path.join(rapid_doc_dir, 'resources', 'ppocrv6_dict.txt')
+            default_params["Rec.rec_keys_path"] = v6_dict_path
 
         if self.is_seal:
             # 印章识别参数
@@ -149,8 +174,19 @@ class RapidOcrModel(object):
             default_params['Det.use_dilation'] = False
             default_params['Det.ocr_version'] = OCRVersion.PPOCRV4
             # default_params['Rec.ocr_version'] = OCRVersion.PPOCRV4 #印章使用v4的rec模型效果更好
-            default_params["Det.engine_type"] = EngineType.ONNXRUNTIME
-            default_params["Rec.engine_type"] = EngineType.ONNXRUNTIME
+            if device == 'openvino_gpu' and check_openvino(target_device="GPU") and not engine_type:
+                default_params["Det.engine_type"] = EngineType.OPENVINO
+                default_params["Rec.engine_type"] = EngineType.OPENVINO
+                default_params["Det.device"] = "GPU"
+                default_params["Rec.device"] = "GPU"
+                default_params["Cls.engine_type"] = EngineType.OPENVINO
+                default_params["Cls.device"] = "GPU"
+            elif device.startswith('cpu') and check_openvino() and not engine_type:
+                default_params["Det.engine_type"] = EngineType.OPENVINO
+                default_params["Rec.engine_type"] = EngineType.OPENVINO
+            else:
+                default_params["Det.engine_type"] = EngineType.ONNXRUNTIME
+                default_params["Rec.engine_type"] = EngineType.ONNXRUNTIME
 
             seal_det_model_path = os.path.join(rapid_doc_dir, 'resources', 'pp-ocrv4_mobile_seal_det.onnx')
             default_params['Det.model_path'] = seal_det_model_path
@@ -171,10 +207,23 @@ class RapidOcrModel(object):
             load_model = getattr(self.ocr_engine, f"_load_{task}_model", None)
             if callable(load_model) and getattr(self.ocr_engine, f"text_{task}", None) is None:
                 load_model()
-        self.onnx_ops_reports = install_onnx_ops(self.ocr_engine, onnx_ops_settings)
-        if self.onnx_ops_reports:
-            for task, report in self.onnx_ops_reports.items():
-                logger.info("OCR {} ONNX ops: {}", task, report)
+        if sycl_engine:
+            from rapid_doc.model.sycl_infer_onnx import attach_sycl_sessions
+
+            self.onnx_ops_reports = {}
+            attach_sycl_sessions(
+                self.ocr_engine,
+                default_params["Det.model_path"],
+                default_params["Rec.model_path"],
+                device=str(sycl_device).upper(),
+                det_drops=(ocr_config or {}).get("sycl_det_drop_outputs"),
+                rec_drops=(ocr_config or {}).get("sycl_rec_drop_outputs"),
+            )
+        else:
+            self.onnx_ops_reports = install_onnx_ops(self.ocr_engine, onnx_ops_settings)
+            if self.onnx_ops_reports:
+                for task, report in self.onnx_ops_reports.items():
+                    logger.info("OCR {} ONNX ops: {}", task, report)
         self.text_detector = self.ocr_engine.text_det
         self.text_recognizer = self.ocr_engine.text_rec
         self.rec_batch_num = self.text_recognizer.rec_batch_num
@@ -379,8 +428,19 @@ class RapidOcrModel(object):
             return None, None
 
         ori_im = img.copy()
-        det_res = self.text_detector(img)
+        # Full-OCR paths (numeric-cell repair, fallback table OCR, seal OCR)
+        # must see the same fixed detector canvas as the main pipeline.
+        # Otherwise this hidden path feeds the GPU plugin new H/W shapes and
+        # bypasses the recognition shape fix below.
+        det_img = img
+        det_scale = 1.0
+        if self._openvino_gpu:
+            canvas = det_canvas_size(img.shape[0], img.shape[1])
+            det_img, det_scale = pad_det_to_canvas(img, canvas)
+        det_res = self.text_detector(det_img)
         dt_boxes, elapse = det_res.boxes, det_res.elapse
+        if dt_boxes is not None and len(dt_boxes) > 0 and det_scale != 1.0:
+            dt_boxes = (np.asarray(dt_boxes, dtype=np.float32) / det_scale)
 
         if dt_boxes is None:
             logger.debug("no dt_boxes found, elapsed : {}".format(elapse))
@@ -408,7 +468,7 @@ class RapidOcrModel(object):
                 img_crop = get_rotate_crop_image(ori_im, tmp_box)
                 img_crop_list.append(img_crop)
 
-        rec_result = self.text_recognizer(TextRecInput(img_crop_list))
+        rec_result = self.text_recognizer_call(TextRecInput(img_crop_list))
         rec_res = list(zip(rec_result.txts, rec_result.scores))
         elapse = rec_result.elapse
         # logger.debug("rec_res num  : {}, elapsed : {}".format(len(rec_res), elapse))
@@ -429,48 +489,79 @@ class RapidOcrModel(object):
         """
         复制 TextRecognizer 类 __call__方法，增加进度条显示
         """
-        img_list = [args.img] if isinstance(args.img, np.ndarray) else args.img
+        img_list = [args.img] if isinstance(args.img, np.ndarray) else list(args.img)
         return_word_box = args.return_word_box
+        real_img_num = len(img_list)
+        if real_img_num == 0:
+            return TextRecOutput([], [], [], [], 0)
 
-        width_list = [img.shape[1] / float(img.shape[0]) for img in img_list]
+        # Every GPU request must see the same recognition tensor
+        # (batch, 3, 48, W).  The last batch is padded with the last crop and
+        # W is fixed by the aspect-ratio cap below.  Both dimensions changing
+        # per request is what drives the GPU plugin's asynchronous kernel
+        # compilation and the production SIGSEGV.
+        batch_num = max(1, OCR_REC_BATCH)
+        # Run the final chunk at its real size instead of padding it up to
+        # batch_num.  Recognition is per image, so the results are identical;
+        # the padding only made every group pay for up to 15 duplicate crops
+        # (the page groups and every table group end on a partial chunk).
+        padded_img_list = list(img_list)
+        img_num = len(padded_img_list)
+
+        width_list = [img.shape[1] / float(img.shape[0]) for img in padded_img_list]
 
         # Sorting can speed up the recognition process
         indices = np.argsort(np.array(width_list))
 
-        img_num = len(img_list)
         rec_res = [("", 0.0)] * img_num
-
-        batch_num = self.text_recognizer.rec_batch_num
-        with tqdm(total=img_num, desc=tqdm_desc, disable=not tqdm_enable) as pbar:
-            index = 0
+        ratio_cap = OCR_REC_MAX_WH_RATIO
+        with tqdm(total=real_img_num, desc=tqdm_desc, disable=not tqdm_enable) as pbar:
             elapse = 0
             for beg_img_no in range(0, img_num, batch_num):
                 end_img_no = min(img_num, beg_img_no + batch_num)
 
                 # Parameter Alignment for PaddleOCR
-                imgC, imgH, imgW = self.text_recognizer.rec_image_shape[:3]
-                max_wh_ratio = imgW / imgH
                 wh_ratio_list = []
                 for ino in range(beg_img_no, end_img_no):
-                    h, w = img_list[indices[ino]].shape[0:2]
-                    wh_ratio = w * 1.0 / h
-                    max_wh_ratio = max(max_wh_ratio, wh_ratio)
-                    wh_ratio_list.append(wh_ratio)
+                    h, w = padded_img_list[indices[ino]].shape[0:2]
+                    wh_ratio_list.append(w * 1.0 / h)
+
+                # Keep the padded width fixed across batches: a changing width
+                # makes the executor retain one large buffer per shape and
+                # eventually loses the device on a long document.
+                max_wh_ratio = ratio_cap
 
                 norm_img_batch = []
                 for ino in range(beg_img_no, end_img_no):
-                    norm_img = self.text_recognizer.resize_norm_img(img_list[indices[ino]], max_wh_ratio)
+                    norm_img = self.text_recognizer.resize_norm_img(padded_img_list[indices[ino]], max_wh_ratio)
                     norm_img_batch.append(norm_img[np.newaxis, :])
                 norm_img_batch = np.concatenate(norm_img_batch).astype(np.float32)
 
                 start_time = time.perf_counter()
-                preds = self.text_recognizer.session(norm_img_batch)
-                line_results, word_results = self.text_recognizer.postprocess_op(
-                    preds,
-                    return_word_box,
-                    wh_ratio_list=wh_ratio_list,
-                    max_wh_ratio=max_wh_ratio,
-                )
+                session = self.text_recognizer.session
+                if hasattr(session, "run_argmax"):
+                    # The sycl session reduces the [B, T, V] probability
+                    # tensor to its per-timestep argmax and max on the device.
+                    # Those are exactly what the CTC decoder computes from it,
+                    # so decode them directly instead of materialising 115 MB
+                    # of probabilities per batch.
+                    preds_idx, preds_prob = session.run_argmax(norm_img_batch)
+                    line_results, word_results = self.text_recognizer.postprocess_op.decode(
+                        preds_idx,
+                        preds_prob,
+                        return_word_box,
+                        wh_ratio_list=wh_ratio_list,
+                        max_wh_ratio=max_wh_ratio,
+                        remove_duplicate=True,
+                    )
+                else:
+                    preds = session(norm_img_batch)
+                    line_results, word_results = self.text_recognizer.postprocess_op(
+                        preds,
+                        return_word_box,
+                        wh_ratio_list=wh_ratio_list,
+                        max_wh_ratio=max_wh_ratio,
+                    )
 
                 for rno, one_res in enumerate(line_results):
                     if return_word_box:
@@ -480,11 +571,11 @@ class RapidOcrModel(object):
                     rec_res[indices[beg_img_no + rno]] = (one_res, None)
                 elapse += time.perf_counter() - start_time
 
-                # 更新进度条，每次增加batch_size，但要注意最后一个batch可能不足batch_size
-                current_batch_size = min(batch_num, img_num - index * batch_num)
-                index += 1
-                pbar.update(current_batch_size)
+                pbar.update(min(batch_num, max(0, real_img_num - beg_img_no)))
 
+            # Drop padded dummy results; real crops are always the first
+            # `real_img_num` entries because padding was appended.
+            rec_res = rec_res[:real_img_num]
             all_line_results, all_word_results = list(zip(*rec_res))
             txts, scores = list(zip(*all_line_results))
         return TextRecOutput(
@@ -533,20 +624,42 @@ class RapidOcrModel(object):
                 total_elapse: 总耗时
             """
         starttime = time.time()
-        # 1、前置处理
-        prepro_img_list = []
+        # 1、前置处理：预分配 batch buffer 直接填充，
+        # 避免 prepro_img_list + concatenate 两份 f32 副本同时驻留内存
+        # （大 batch 下可达数 GB，iGPU 共享内存环境易触发系统 OOM）。
+        if not img_list:
+            return [], 0
 
-        for img in img_list:
+        # 同一批图像尺寸一致，preprocess 的 resize 目标与 limit_side_len 相同，
+        # 只需创建一次 DetPreProcess 并统一完成 resize + 归一化 + 转置。
+        img_inputs = None
+        prepro_shape = None
+        preprocess_op = None
+
+        for i, img in enumerate(img_list):
             ori_img_shape = img.shape[0], img.shape[1]
-            self.text_detector.preprocess_op = self.text_detector.get_preprocess(max(img.shape[0], img.shape[1]))
-            prepro_img = self.text_detector.preprocess_op(img)
-            if prepro_img is None:
+            if preprocess_op is None:
+                preprocess_op = self.text_detector.get_preprocess(max(img.shape[0], img.shape[1]))
+            resized_img = preprocess_op.resize(img)
+            if resized_img is None:
                 return [(None, 0) for _ in img_list], 0
+            if img_inputs is None:
+                prepro_shape = (3,) + resized_img.shape[:2]
+                img_inputs = np.empty((len(img_list),) + prepro_shape, dtype=np.float32)
+            elif resized_img.shape[:2] != img_inputs.shape[2:]:
+                raise ValueError(
+                    f'inconsistent preprocessed shapes: {img_inputs.shape[2:]} '
+                    f'vs {resized_img.shape[:2]}'
+                )
 
-            prepro_img_list.append(prepro_img)
-
-        # 拼接 batch
-        img_inputs = np.concatenate(prepro_img_list, axis=0)
+            # 融合归一化 + 转置，直接写入预分配 buffer：
+            # 与原实现 `(resized.astype(f32) * scale - mean) / std` 运算顺序一致，
+            # 但用 in-place 运算省去 3 份临时数组与一次 extra copy。
+            out = resized_img.astype(np.float32)
+            out *= preprocess_op.scale
+            out -= preprocess_op.mean
+            out /= preprocess_op.std
+            img_inputs[i] = out.transpose(2, 0, 1)
 
         # 2、批处理推理
         batch_preds = self.text_detector.session(img_inputs)

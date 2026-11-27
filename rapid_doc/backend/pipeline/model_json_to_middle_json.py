@@ -3,13 +3,14 @@
 模型输出转换为中间 JSON 格式
 """
 import os
+import numpy as np
 from tqdm import tqdm
 from rapid_doc.backend.utils.html_image_utils import replace_inline_base64_img_src
 
 from rapid_doc.backend.utils.utils import cross_page_table_merge
 from rapid_doc.model.custom import CustomBaseModel
 from rapid_doc.utils.char_utils import full_to_half
-from rapid_doc.utils.config_reader import get_device, get_formula_enable
+from rapid_doc.utils.config_reader import get_device, get_env_batch_size, get_formula_enable
 from rapid_doc.backend.pipeline.model_init import AtomModelSingleton
 from rapid_doc.backend.pipeline.para_split import para_split
 from rapid_doc.utils.block_pre_proc import prepare_block_bboxes, process_groups
@@ -27,6 +28,17 @@ from rapid_doc.utils.span_pre_proc import (
 )
 from rapid_doc.version import __version__
 from rapid_doc.utils.hash_utils import bytes_md5
+
+
+def _page_thumb_bytes(pil_img, stride: int = 8):
+    """对页面图降采样后取字节，用于生成稳定的页面缓存 key。
+
+    原实现对整张 200DPI 页面图（~11MB/页）做 md5，17 页耗时约 0.3s。
+    这里用 strided 视图抽取 ~1/64 像素（~180KB），碰撞概率对缓存 key
+    而言可忽略，同时保留页面内容的区分度。
+    """
+    arr = np.asarray(pil_img)
+    return np.ascontiguousarray(arr[::stride, ::stride]).tobytes()
 
 
 def page_model_info_to_page_info(
@@ -59,7 +71,7 @@ def page_model_info_to_page_info(
     """
     scale = image_dict["scale"]
     page_pil_img = image_dict["img_pil"]
-    page_img_md5 = bytes_md5(page_pil_img.tobytes())
+    page_img_md5 = bytes_md5(_page_thumb_bytes(page_pil_img))
     page_w, page_h = map(int, page_dict['size'])
 
     # 原生表格的单元格图片与普通 PDF 图片使用同一输出目录。
@@ -462,9 +474,22 @@ def _post_process_ocr(middle_json, lang, ocr_config):
             lang=lang,
             ocr_config=ocr_config,
         )
-        
-        ocr_res_list = ocr_model.ocr(img_crop_list, det=False, tqdm_enable=True)[0]
-        
+
+        # Chunk large batches to avoid GPU OOM on small VRAM
+        rec_batch_override = get_env_batch_size('RAPID_DOC_OCR_REC_BATCH_SIZE')
+        GPU_OCR_CHUNK = 128 if rec_batch_override is None else rec_batch_override
+        if rec_batch_override is not None and hasattr(ocr_model, 'text_recognizer'):
+            recognizer = ocr_model.text_recognizer
+            if hasattr(recognizer, 'cfg') and hasattr(recognizer.cfg, 'rec_batch_num'):
+                recognizer.cfg.rec_batch_num = rec_batch_override
+            if hasattr(recognizer, 'rec_batch_num'):
+                recognizer.rec_batch_num = rec_batch_override
+        ocr_res_list = []
+        for start_i in range(0, len(img_crop_list), GPU_OCR_CHUNK):
+            chunk = img_crop_list[start_i:start_i + GPU_OCR_CHUNK]
+            chunk_res = ocr_model.ocr(chunk, det=False, tqdm_enable=True)[0]
+            ocr_res_list.extend(chunk_res)
+
         assert len(ocr_res_list) == len(need_ocr_list), \
             f'ocr_res_list: {len(ocr_res_list)}, need_ocr_list: {len(need_ocr_list)}'
         

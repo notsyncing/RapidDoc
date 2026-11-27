@@ -6,7 +6,7 @@ from loguru import logger
 
 from .model_init import MineruPipelineModel
 from ...cli.common import convert_pdf_to_bytes_by_pypdfium2
-from ...utils.config_reader import get_device
+from ...utils.config_reader import get_device, get_env_batch_size
 from ...utils.enum_class import ImageType
 from ...utils.hash_utils import make_hashable
 from ...utils.pdf_classify import classify
@@ -53,6 +53,66 @@ class ModelSingleton:
         return self._models[key]
 
 
+def _apply_engine_env(layout_config, ocr_config, formula_config, table_config):
+    """Route every model family to the in-process sycl-infer executor.
+
+    The Python API selects this with ``RapidDoc(inference_engine=...)``, but
+    the HTTP service and ``do_parse`` build ``ModelSingleton`` directly.  The
+    ``RAPID_DOC_ENGINE`` environment variable is the process-wide switch for
+    those entry points; an explicit engine in a caller's config is replaced,
+    matching ``RapidDoc.__init__``.
+    """
+    engine = str(os.getenv("RAPID_DOC_ENGINE", "")).lower().replace("-", "_")
+    if engine not in ("sycl_infer", "sycl_infer_onnx"):
+        return layout_config, ocr_config, formula_config, table_config
+
+    from ...model.layout.rapid_layout_self import EngineType as LayoutEngineType
+    from ...model.formula.rapid_formula_self import EngineType as FormulaEngineType
+    from ...model.table.rapid_table_self import EngineType as TableEngineType
+
+    device = os.getenv("SYCL_INFER_ONNX_DEVICE", "GPU")
+    layout_config = dict(layout_config or {})
+    ocr_config = dict(ocr_config or {})
+    formula_config = dict(formula_config or {})
+    table_config = dict(table_config or {})
+
+    layout_config["engine_type"] = LayoutEngineType.SYCL_INFER
+    layout_cfg = dict(layout_config.get("engine_cfg") or {})
+    layout_cfg.setdefault("device", device)
+    # The detector's third output is the [N, 200, 200] int32 mask stack.
+    if os.getenv("RAPID_DOC_LAYOUT_MASK_U8", "1") != "0":
+        layout_cfg.setdefault("output_modes", {"2": "u8"})
+    layout_config["engine_cfg"] = layout_cfg
+
+    formula_engine = os.getenv("RAPID_DOC_FORMULA_ENGINE", "").lower()
+    if formula_engine in ("onnxruntime", "cpu"):
+        # Explicit A/B only.  The sycl formula Loop now carries the chained
+        # value's shape and bounds its body pool, so the default is sycl.
+        formula_config["engine_type"] = FormulaEngineType.ONNXRUNTIME
+        formula_config["engine_cfg"] = dict(formula_config.get("engine_cfg") or {})
+    else:
+        formula_config["engine_type"] = FormulaEngineType.SYCL_INFER
+        formula_cfg = dict(formula_config.get("engine_cfg") or {})
+        formula_cfg.setdefault("device", device)
+        formula_config["engine_cfg"] = formula_cfg
+
+    logger.info("[RapidFormula] Using engine_name: {}",
+                getattr(formula_config["engine_type"], "value",
+                        formula_config["engine_type"]))
+    logger.info("[RapidLayout] Using engine_name: {}",
+                getattr(layout_config["engine_type"], "value",
+                        layout_config["engine_type"]))
+    table_config["engine_type"] = TableEngineType.SYCL_INFER
+    table_cfg = dict(table_config.get("engine_cfg") or {})
+    table_cfg.setdefault("device", device)
+    table_config["engine_cfg"] = table_cfg
+
+    ocr_config["engine_type"] = "sycl_infer"
+    ocr_config["sycl_device"] = device
+    ocr_config["sycl_infer"] = True
+    return layout_config, ocr_config, formula_config, table_config
+
+
 def custom_model_init(
     lang=None,
     formula_enable=True,
@@ -65,6 +125,10 @@ def custom_model_init(
     model_init_start = time.time()
     # 从配置文件读取model-dir和device
     device = get_device()
+
+    layout_config, ocr_config, formula_config, table_config = _apply_engine_env(
+        layout_config, ocr_config, formula_config, table_config
+    )
 
     final_formula_config = {"enable": formula_enable}
     if formula_config is not None:
@@ -83,6 +147,13 @@ def custom_model_init(
     }
 
     custom_model = MineruPipelineModel(**model_input)
+
+    if device == 'openvino_gpu' and os.getenv('RAPID_DOC_OPENVINO_PRECOMPILE') == '1':
+        try:
+            from ...utils.openvino_warmup import warmup_openvino_gpu_pipeline
+            warmup_openvino_gpu_pipeline(custom_model)
+        except Exception as exc:
+            logger.warning(f'OpenVINO GPU precompile failed: {exc}')
 
     model_init_cost = time.time() - model_init_start
     logger.info(f'model init cost: {model_init_cost}')
@@ -114,7 +185,8 @@ def doc_analyze(
         pdf_bytes_list = pdf_bytes_list_all
     """
     适当调大MIN_BATCH_INFERENCE_SIZE可以提高性能，更大的 MIN_BATCH_INFERENCE_SIZE会消耗更多内存，
-    可通过环境变量MINERU_MIN_BATCH_INFERENCE_SIZE设置，默认值为384。
+    可通过环境变量RAPID_DOC_PAGE_BATCH_SIZE设置，默认值为384；
+    兼容旧环境变量MINERU_MIN_BATCH_INFERENCE_SIZE。
     """
     # -------- 参数归一化 --------
     original_image_list = []
@@ -134,7 +206,11 @@ def doc_analyze(
 
     if lang_list is None:
         lang_list = ["ch"] * len(pdf_bytes_list)
-    min_batch_inference_size = int(os.environ.get('MINERU_MIN_BATCH_INFERENCE_SIZE', 384))
+    page_batch_size = get_env_batch_size('RAPID_DOC_PAGE_BATCH_SIZE')
+    if page_batch_size is None:
+        min_batch_inference_size = int(os.environ.get('MINERU_MIN_BATCH_INFERENCE_SIZE', 384))
+    else:
+        min_batch_inference_size = page_batch_size
 
     # 收集所有页面信息
     all_pages_info = []  # 存储(dataset_index, page_index, img, ocr, lang, width, height)
@@ -298,8 +374,76 @@ def batch_image_analyze(
 
     model_manager = ModelSingleton()
 
+    # The table model is built lazily from BatchAnalyze's config (after the
+    # native table route declines a table), so the engine selection has to be
+    # in these dicts before BatchAnalyze copies them, not only in
+    # custom_model_init.
+    layout_config, ocr_config, formula_config, table_config = _apply_engine_env(
+        layout_config, ocr_config, formula_config, table_config
+    )
+
     batch_ratio = 1
     device = get_device()
+
+    if device == 'openvino_gpu':
+        from ...model.layout.rapid_layout_self import EngineType as LayoutEngineType
+        from ...model.table.rapid_table_self import EngineType as TableEngineType
+        from rapidocr import EngineType as OCREngineType
+
+        # Inject OpenVINO GPU config before BatchAnalyze so that ALL code
+        # paths (including _process_single_table → get_atom_model) use it.
+        if layout_config is None:
+            layout_config = {}
+        layout_config.setdefault('engine_type', LayoutEngineType.OPENVINO)
+        layout_cfg = layout_config.setdefault('engine_cfg', {})
+        layout_cfg.setdefault('device', 'GPU')
+        layout_cfg.setdefault('performance_hint', 'THROUGHPUT')
+        layout_cfg.setdefault('performance_num_requests', 4)
+
+        if ocr_config is None:
+            ocr_config = {}
+        ocr_config.setdefault('Det.engine_type', OCREngineType.OPENVINO)
+        ocr_config.setdefault('Rec.engine_type', OCREngineType.OPENVINO)
+        ocr_config.setdefault('Cls.engine_type', OCREngineType.OPENVINO)
+        ocr_config.setdefault('Det.device', 'GPU')
+        ocr_config.setdefault('Rec.device', 'GPU')
+        ocr_config.setdefault('Cls.device', 'GPU')
+        # GPU 上增加 OCR batch 大小，让小模型也能充分利用 GPU 吞吐
+        ocr_config.setdefault('Det.rec_batch_num', 32)
+        ocr_config.setdefault('Rec.rec_batch_num', 32)
+        ocr_config.setdefault('Cls.cls_batch_num', 32)
+
+        if table_config is None:
+            table_config = {}
+        table_config.setdefault('engine_type', TableEngineType.OPENVINO)
+        table_cfg = table_config.setdefault('engine_cfg', {})
+        # Keep table inference on the GPU by default. A single process-wide
+        # Core plus one shared OCR engine keeps the GPU context stable; set
+        # RAPID_DOC_TABLE_CPU=1 only as a diagnostic/fallback.
+        table_device = 'CPU' if os.getenv('RAPID_DOC_TABLE_CPU') == '1' else 'GPU'
+        table_cfg.setdefault('device', table_device)
+        table_config.setdefault('wireless_device', table_device)
+        table_cfg.setdefault('performance_hint', 'THROUGHPUT')
+        table_cfg.setdefault('performance_num_requests', 4)
+
+        # The persistent GPU blob cache is opt-in: a stale or partially written
+        # blob makes the plugin return empty OCR detections (see
+        # openvino_core.get_gpu_cache_dir).  In-memory shape buckets remain.
+        from ...utils.openvino_core import get_gpu_cache_dir
+        cache_dir = get_gpu_cache_dir()
+        if cache_dir:
+            os.makedirs(cache_dir, exist_ok=True)
+            layout_cfg.setdefault('cache_dir', cache_dir)
+            table_cfg.setdefault('cache_dir', cache_dir)
+            logger.info(f'OpenVINO GPU cache dir: {cache_dir}')
+
+        # batch_ratio 固定为 1：OpenVINO 各模型的输入张量和激活池都随
+        # batch 线性增长并驻留，放大 batch 会同步放大整条 GPU 管线的
+        # 内存峰值（iGPU 共享内存下直接计入系统内存，8 倍放大曾导致
+        # 64 页大文档 OOM）。batch_ratio=1 + det 显存预算限制已在
+        # test2.pdf 全流程验证：峰值 9.3GB，系统可用内存全程 ≥3.7GB。
+        # 吞吐可通过 Det.rec_batch_num 等 batch 配置单独调节。
+        batch_ratio = 1
 
     if str(device).startswith('npu'):
         try:

@@ -1,4 +1,6 @@
 # Copyright (c) Opendatalab. All rights reserved.
+import os
+import re
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
@@ -575,6 +577,35 @@ def _expand_header_count_by_rowspan(rows, header_count: int) -> int:
     return expanded_header_count
 
 
+def _table_blank_ratio(state: TableMergeState) -> float:
+    """Fraction of physical cells without visible content."""
+    cells = state.soup.find_all(["td", "th"])
+    if not cells:
+        return 1.0
+    blank = sum(1 for cell in cells if not _cell_has_semantic_content(cell))
+    return blank / len(cells)
+
+
+def _has_sharp_density_drop(current_state: TableMergeState, previous_state: TableMergeState) -> bool:
+    """Reject continuation pages whose grid is much sparser than the previous page.
+
+    A structurally failed model result often decodes a long unruled table into
+    dozens of mostly empty rows. Appending it to an otherwise dense table
+    corrupts the whole cross-page table, so keep the two tables separate.
+    """
+    if os.getenv("RAPID_DOC_TABLE_DENSITY_GUARD", "1") == "0":
+        return False
+    # Normal financial tables with a few blank cells must still merge across
+    # pages; the ratio conditions below ignore them. A grid that is mostly
+    # empty is rejected regardless of absolute size.
+    current_blank_ratio = _table_blank_ratio(current_state)
+    previous_blank_ratio = _table_blank_ratio(previous_state)
+    return (
+        current_blank_ratio >= 0.5
+        and current_blank_ratio - previous_blank_ratio >= 0.3
+    )
+
+
 def can_merge_by_structure(
     current_state: TableMergeState,
     previous_state: TableMergeState,
@@ -594,10 +625,48 @@ def can_merge_by_structure(
             if abs(table1_width - table2_width) / min(table1_width, table2_width) >= 0.1:
                 return False
 
+    if _has_sharp_density_drop(current_state, previous_state):
+        return False
+
     if previous_state.total_cols == current_state.total_cols:
         return True
 
     return check_rows_match(previous_state, current_state)
+
+
+_NUMERIC_CELL_PATTERN = re.compile(r'^[-+(]?(?:\d[\d,.]*%?|\d+\.\d+)[)]?$')
+
+
+def _is_numeric_cell_text(text: str) -> bool:
+    normalized = full_to_half(text).strip().replace(' ', '')
+    return bool(normalized) and bool(_NUMERIC_CELL_PATTERN.match(normalized))
+
+
+def _front_row_texts(state: TableMergeState) -> tuple[str, ...]:
+    if not state.front_header_info:
+        return ()
+    return tuple(text for text in state.front_header_info[0].normalized_texts if text)
+
+
+def _has_conflicting_table_headers(current_state: TableMergeState, previous_state: TableMergeState) -> bool:
+    """检测两页表格首行是否为互不相同的表头。
+
+    跨页续表要么重复同一表头，要么直接以数据行开始；若新页首行是
+    另一组表头（如上一页末尾是利润表、本页开头是资产负债表），
+    强行合并会丢掉整张表，因此应拒绝合并。
+    """
+    current_texts = _front_row_texts(current_state)
+    previous_texts = _front_row_texts(previous_state)
+    if len(current_texts) < 2 or len(previous_texts) < 2:
+        return False
+    # 首行包含数值时按数据行处理，通常是续表的正文行。
+    if any(_is_numeric_cell_text(text) for text in current_texts):
+        return False
+
+    current_set = set(current_texts)
+    previous_set = set(previous_texts)
+    overlap = len(current_set & previous_set) / max(1, len(current_set | previous_set))
+    return overlap < 0.2
 
 
 def can_merge_tables(current_state: TableMergeState, previous_state: TableMergeState):
@@ -640,6 +709,12 @@ def can_merge_tables(current_state: TableMergeState, previous_state: TableMergeS
     table2_width = x1_t2 - x0_t2
 
     if abs(table1_width - table2_width) / min(table1_width, table2_width) >= 0.1:
+        return False
+
+    if _has_conflicting_table_headers(current_state, previous_state):
+        return False
+
+    if _has_sharp_density_drop(current_state, previous_state):
         return False
 
     if previous_state.total_cols == current_state.total_cols:
@@ -1107,6 +1182,38 @@ def perform_table_merge(
     previous_state.dirty = True
 
 
+def drop_empty_table_blocks(pdf_info):
+    """Remove table blocks that have no semantic cell content.
+
+    Density checks can intentionally leave an empty continuation table as a
+    separate block instead of merging it. Such a block carries no information
+    and would otherwise surface as an empty table in the output.
+    """
+    if os.getenv("RAPID_DOC_DROP_EMPTY_TABLES", "1") == "0":
+        return
+    for page_info in pdf_info:
+        for key in ("para_blocks", "preproc_blocks"):
+            blocks = page_info.get(key) or []
+            kept = []
+            for block in blocks:
+                if block.get("type") != BlockType.TABLE:
+                    kept.append(block)
+                    continue
+                html_code = ""
+                for sub in block.get("blocks", []):
+                    for line in sub.get("lines", []):
+                        for span in line.get("spans", []):
+                            html_code += span.get("html", "") or ""
+                if not html_code.strip():
+                    continue
+                soup = BeautifulSoup(html_code, "html.parser")
+                cells = soup.find_all(["td", "th"])
+                if cells and all(not _cell_has_semantic_content(cell) for cell in cells):
+                    continue
+                kept.append(block)
+            page_info[key] = kept
+
+
 def merge_table(page_info_list):
     """合并跨页表格."""
     state_cache: dict[int, TableMergeState] = {}
@@ -1164,3 +1271,11 @@ def merge_table(page_info_list):
     for state in state_cache.values():
         if state.dirty and id(state.owner_block) not in merged_away_blocks:
             _serialize_table_state_html(state)
+
+    if merged_away_blocks:
+        # 已并入上一页的续表不应再作为空表格输出。
+        for page_info in page_info_list:
+            para_blocks = page_info.get("para_blocks", [])
+            page_info["para_blocks"] = [
+                block for block in para_blocks if id(block) not in merged_away_blocks
+            ]

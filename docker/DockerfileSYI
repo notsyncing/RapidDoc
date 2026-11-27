@@ -91,15 +91,18 @@ RUN cd /app/wheels && \
 RUN SYCL_LIB_DIR="$(python3 -c 'import pathlib, sycl_infer; print(pathlib.Path(sycl_infer.__file__).parent / "_lib")')" && \
     ln -sf "$SYCL_LIB_DIR/libsycl_infer_onnx.so.1.0.0" /usr/local/lib/libsycl_infer_onnx.so.1 && \
     ln -sf "$SYCL_LIB_DIR/libsycl_infer_onnx.so.1.0.0" /usr/local/lib/libsycl_infer_onnx.so && \
-    echo "$SYCL_LIB_DIR" > /etc/ld.so.conf.d/sycl-infer.conf && \
+    echo "$SYCL_LIB_DIR" > /etc/ld.so.conf.d/00-sycl-infer.conf && \
     ldconfig && \
     test -f /usr/local/lib/libsycl_infer_onnx.so.1
 
 # The Python wheel carries libsycl/oneDNN but not the Unified Runtime loader,
 # its Level Zero adapters or UMF, so install the matching oneAPI runtime from
 # Intel's apt repository.  This is runtime-only: no compiler toolchain, and
-# nothing is copied from the host.  2026.1.1 matches the wheel's libsycl.so.9
-# (libur_loader 0.12); a newer runtime is not assumed to be ABI-compatible.
+# nothing is copied from the host.  The 2026.2.0 wheel's libsycl_infer_onnx.so
+# is built against oneAPI 2026.2.0 and needs its defaultAsyncHandler symbol;
+# the 2026.1.1 runtime's libsycl.so.9 does not provide it.  Pin the matching
+# 2026.2.0 runtime.  The wheel's own libsycl must win ldconfig resolution over
+# the runtime copy, hence the 00- prefix on its conf file above.
 RUN curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
         | gpg --dearmor -o /usr/share/keyrings/oneapi-archive-keyring.gpg && \
     echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
@@ -107,7 +110,8 @@ RUN curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-P
     apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && \
     apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends \
         libhwloc15 \
-        intel-oneapi-runtime-dpcpp-sycl-core=2026.1.1-325 \
+        intel-oneapi-runtime-dpcpp-sycl-core=2026.2.0-863 \
+        intel-oneapi-runtime-openmp=2026.2.0-863 \
         intel-oneapi-umf-1.2 \
         intel-oneapi-runtime-tbb && \
     echo /opt/intel/oneapi/redist/lib > /etc/ld.so.conf.d/oneapi-runtime.conf && \

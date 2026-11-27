@@ -56,6 +56,8 @@ class PaddleCls:
     def __init__(self, cfg):
         if cfg["engine_type"] is None:
             cfg["engine_type"] = EngineType.ONNXRUNTIME
+        elif isinstance(cfg["engine_type"], str):
+            cfg["engine_type"] = EngineType(cfg["engine_type"])
         self.session = get_engine(cfg["engine_type"])(cfg)
         self.inp_h = 224
         self.inp_w = 224

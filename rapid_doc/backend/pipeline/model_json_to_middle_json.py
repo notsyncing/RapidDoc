@@ -12,7 +12,7 @@ from rapid_doc.backend.utils.html_image_utils import replace_inline_base64_img_s
 from rapid_doc.backend.utils.utils import cross_page_table_merge
 from rapid_doc.model.custom import CustomBaseModel
 from rapid_doc.utils.char_utils import full_to_half
-from rapid_doc.utils.config_reader import get_formula_enable
+from rapid_doc.utils.config_reader import get_env_batch_size, get_formula_enable
 from rapid_doc.backend.pipeline.model_init import AtomModelSingleton
 from rapid_doc.backend.pipeline.para_split import para_split
 from rapid_doc.backend.pipeline.page_orientation import (
@@ -573,13 +573,28 @@ def _post_process_ocr(middle_json, lang, ocr_config):
                     span.pop('np_img')
     
     if img_crop_list:
+        atom_model_manager = AtomModelSingleton()
         try:
-            ocr_model = AtomModelSingleton().get_atom_model(
+            ocr_model = atom_model_manager.get_atom_model(
                 atom_model_name='ocr',
                 lang=lang,
                 ocr_config=ocr_config,
             )
-            ocr_res_list = ocr_model.ocr(img_crop_list, det=False, tqdm_enable=True)[0]
+
+            # Chunk large batches to avoid GPU OOM on small VRAM
+            rec_batch_override = get_env_batch_size('RAPID_DOC_OCR_REC_BATCH_SIZE')
+            GPU_OCR_CHUNK = 128 if rec_batch_override is None else rec_batch_override
+            if rec_batch_override is not None and hasattr(ocr_model, 'text_recognizer'):
+                recognizer = ocr_model.text_recognizer
+                if hasattr(recognizer, 'cfg') and hasattr(recognizer.cfg, 'rec_batch_num'):
+                    recognizer.cfg.rec_batch_num = rec_batch_override
+                if hasattr(recognizer, 'rec_batch_num'):
+                    recognizer.rec_batch_num = rec_batch_override
+            ocr_res_list = []
+            for start_i in range(0, len(img_crop_list), GPU_OCR_CHUNK):
+                chunk = img_crop_list[start_i:start_i + GPU_OCR_CHUNK]
+                chunk_res = ocr_model.ocr(chunk, det=False, tqdm_enable=True)[0]
+                ocr_res_list.extend(chunk_res)
         except (FileNotFoundError, ImportError, RuntimeError) as exc:
             if not all(s.get("_repair_native") and s.get("content", "").strip() for s in need_ocr_list):
                 raise
@@ -587,7 +602,6 @@ def _post_process_ocr(middle_json, lang, ocr_config):
             for span in need_ocr_list:
                 span.pop("_repair_native")
             return
-        
         assert len(ocr_res_list) == len(need_ocr_list), \
             f'ocr_res_list: {len(ocr_res_list)}, need_ocr_list: {len(need_ocr_list)}'
         

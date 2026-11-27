@@ -1,6 +1,7 @@
 """Group recognition crops by width to avoid excessive shared padding."""
 
 import math
+import os
 
 
 def batch_ranges(ratios, indices, batch_size, height=48, base_width=320):
@@ -48,6 +49,12 @@ def recognize_lines(
         order = indices[start:end]
         ratios = [widths[i] for i in order]
         max_ratio = max(width / height, *ratios)
+        ratio_cap = os.getenv("RAPID_DOC_OCR_MAX_WH_RATIO")
+        if ratio_cap:
+            try:
+                max_ratio = float(ratio_cap)
+            except ValueError:
+                pass
         if use_preallocated:
             batch_width = int(height * max_ratio)
             tensor = resize_ocr_batch([images[i] for i in order], channels, height, batch_width)
@@ -55,12 +62,24 @@ def recognize_lines(
             inputs = [recognizer.resize_norm_img(images[i], max_ratio) for i in order]
             tensor = np.stack(inputs).astype(np.float32, copy=False)
         tick = time.perf_counter()
-        lines, words = recognizer.postprocess_op(
-            recognizer.session(tensor),
-            return_word_box,
-            wh_ratio_list=ratios,
-            max_wh_ratio=max_ratio,
-        )
+        session = recognizer.session
+        if hasattr(session, "run_argmax"):
+            preds_idx, preds_prob = session.run_argmax(tensor)
+            lines, words = recognizer.postprocess_op.decode(
+                preds_idx,
+                preds_prob,
+                return_word_box,
+                wh_ratio_list=ratios,
+                max_wh_ratio=max_ratio,
+                remove_duplicate=True,
+            )
+        else:
+            lines, words = recognizer.postprocess_op(
+                session(tensor),
+                return_word_box,
+                wh_ratio_list=ratios,
+                max_wh_ratio=max_ratio,
+            )
         for i, index in enumerate(order):
             results[index] = (lines[i], words[i] if return_word_box else None)
         elapsed += time.perf_counter() - tick

@@ -13,6 +13,7 @@ from omegaconf import DictConfig, OmegaConf
 class EngineType(Enum):
     ONNXRUNTIME = "onnxruntime"
     OPENVINO = "openvino"
+    SYCL_INFER = "sycl_infer"
 
 
 @lru_cache(maxsize=1)
@@ -84,8 +85,13 @@ class ModelSession(ABC):
 
 
 def resolve_engine(package, engine_type):
-    if EngineType(engine_type) == EngineType.ONNXRUNTIME:
+    engine = EngineType(engine_type)
+    if engine == EngineType.ONNXRUNTIME:
         return import_module(".onnxruntime", package).OrtInferSession
+    if engine == EngineType.SYCL_INFER:
+        from rapid_doc.model.sycl_infer_onnx import SyclInferSession
+
+        return SyclInferSession
 
     def openvino(cfg):
         from rapid_doc.utils.device_env import device_from_env

@@ -77,3 +77,13 @@ _build/
 # lopdf doctest outputs
 /rust/vendor/lopdf-f64/output.pdf
 /rust/vendor/lopdf-f64/output_max_compressed.pdf
+**/rapid_*_self/**/models/*
+build/
+
+# Reassembled OpenVINO wheel (tracked as .part* volumes)
+docker/wheels/*.whl
+
+# Ship the prebuilt sycl-infer wheel as <= 50 MB volumes (never the combined
+# wheel, which exceeds GitHub's per-file limit)
+!docker/wheels/sycl_infer-*.whl.part*
+!docker/wheels/sycl_infer-*.whl.sha256

@@ -13,20 +13,21 @@ from ...model.table.rapid_table import RapidTableModel
 from ...model.docvortex_adapter import use_docvortex_table_rules, use_docvortex_ocr_table_rules
 from ...utils.device_env import DEFAULT_DEVICE, device_from_env
 from ...utils.hash_utils import make_hashable
+from rapid_doc.utils.gpu_lock import serialized
 
 def table_model_init(lang=None, ocr_config=None, table_config=None):
     ocr_config_clean = None
     if ocr_config is not None:
         ocr_config_clean = copy.deepcopy(ocr_config)
         ocr_config_clean.pop("custom_model", None)
+    # Reuse the process-wide OCR engine instead of compiling a second
+    # table-specific OCR model. A second GPU OCR engine competes for the same
+    # OpenVINO GPU context and was the main source of post-table instability.
     atom_model_manager = AtomModelSingleton()
     ocr_engine = atom_model_manager.get_atom_model(
         atom_model_name=AtomicModel.OCR,
-        det_db_box_thresh=0.5,
-        det_db_unclip_ratio=1.6,
         lang=lang,
         ocr_config=ocr_config_clean,
-        enable_merge_det_boxes=False
     )
     table_model = RapidTableModel(ocr_engine, table_config)
     return table_model
@@ -67,6 +68,7 @@ class AtomModelSingleton:
         return cls._instance
 
     @synchronized(model_cache)
+    @serialized
     def get_atom_model(self, atom_model_name: str, **kwargs):
         if atom_model_name in [AtomicModel.Layout]:
             key = (atom_model_name, make_hashable(kwargs.get('layout_config', None)))
@@ -142,8 +144,8 @@ class MineruPipelineModel:
         self.ocr_config = kwargs.get('ocr_config')
         self.formula_config = kwargs.get('formula_config')
         self.apply_formula = self.formula_config.get('enable', True)
-        self.table_config = kwargs.get('table_config')
-        self.apply_table = self.table_config.get('enable', True)
+        self.table_config = kwargs.get('table_config') or {}
+        self.apply_table = self.table_config.pop('enable', True)
         self.lang = kwargs.get('lang', None)
         self.device = kwargs.get('device', DEFAULT_DEVICE)
         logger.info(

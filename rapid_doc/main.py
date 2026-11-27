@@ -98,6 +98,8 @@ class RapidDoc:
         pdf_pages_batch: int = 64,
         max_workers: int | str = "auto",
         pipeline_parallel: bool | str = "auto",
+        inference_engine: str | None = None,
+        sycl_device: str = "GPU",
     ) -> None:
         if max_workers != "auto" and (type(max_workers) is not int or max_workers < 1):
             raise ValueError("max_workers must be a positive integer or 'auto'")
@@ -109,6 +111,83 @@ class RapidDoc:
         self.ocr_config = ocr_config or {}
         self.formula_config = formula_config or {}
         self.table_config = table_config or {}
+
+        # In-process sycl-infer routing: every model family uses the local
+        # libsycl_infer_onnx executor on `sycl_device` (GPU by default).
+        engine = inference_engine or os.getenv("RAPID_DOC_ENGINE")
+        if engine and str(engine).lower().replace("-", "_") in (
+                "sycl_infer", "sycl_infer_onnx"):
+            from rapid_doc.model.formula.rapid_formula_self import EngineType as FormulaEngine
+            from rapid_doc.model.layout.rapid_layout_self import EngineType as LayoutEngine
+            from rapid_doc.model.table.rapid_table_self import EngineType as TableEngine
+
+            self.layout_config = dict(self.layout_config)
+            self.layout_config["engine_type"] = LayoutEngine.SYCL_INFER
+            self.layout_config["engine_cfg"] = {
+                **dict(self.layout_config.get("engine_cfg") or {}),
+                "device": sycl_device,
+                # The detector's third output is the instance-mask stack,
+                # [N, 200, 200] int32 - 48 MB for a page and 768 MB for a
+                # 16-page batch.  The pipeline immediately truncates every
+                # mask to a byte (`mask.astype(np.uint8)`, then its contours),
+                # so the device casts it and 4x fewer bytes cross the bus.
+                # Values are 0/1, so the byte is exact.
+                "output_modes": ({"2": "u8"}
+                                 if os.getenv("RAPID_DOC_LAYOUT_MASK_U8", "1") != "0" else {}),
+            }
+            self.formula_config = dict(self.formula_config)
+            # Formula runs on the same sycl engine as every other stage.  The
+            # Loop now propagates a chained carried value's shape and bounds
+            # its body pool during the loop, so the 2 500-iteration decoder no
+            # longer reaches OUT_OF_DEVICE_MEMORY.  RAPID_DOC_FORMULA_ENGINE=
+            # onnxruntime remains only as an explicit A/B.
+            formula_engine = os.getenv("RAPID_DOC_FORMULA_ENGINE", "").lower()
+            if formula_engine in ("onnxruntime", "cpu"):
+                self.formula_config["engine_type"] = FormulaEngine.ONNXRUNTIME
+                self.formula_config["engine_cfg"] = dict(
+                    self.formula_config.get("engine_cfg") or {})
+            else:
+                self.formula_config["engine_type"] = FormulaEngine.SYCL_INFER
+                self.formula_config["engine_cfg"] = {
+                    **dict(self.formula_config.get("engine_cfg") or {}),
+                    "device": sycl_device,
+                }
+            self.table_config = dict(self.table_config)
+            self.table_config["engine_type"] = TableEngine.SYCL_INFER
+            self.table_config["engine_cfg"] = {
+                **dict(self.table_config.get("engine_cfg") or {}),
+                "device": sycl_device,
+            }
+            self.ocr_config = dict(self.ocr_config)
+            self.ocr_config["engine_type"] = "sycl_infer"
+            self.ocr_config["sycl_device"] = sycl_device
+            # The OCR pipeline chooses its batching path from Det/Rec.device.
+            # Keep RapidOCR's own device selection alone (it is replaced after
+            # construction) but tell the batcher this is a GPU session.
+            self.ocr_config["sycl_infer"] = True
+
+            # A770 (16 GB) batch budget for the in-process executor.  These are
+            # conservative defaults; an explicit env value still wins.
+            for k, v in {
+                # Batched layout is correct: the sycl-infer ONNX executor's
+                # int64 Transpose (the source of the detector's `orders`
+                # column) used column-major output indexing, which is an
+                # identity only at batch=1.  Fixed in sycl-infer and covered
+                # by tests/test_sycl_layout_batch.py.  16 is the measured
+                # full-pipeline safe maximum: one 16-page group uses 6.2 GB
+                # RSS and runs the 138-page report in 319 s.  24 is unstable
+                # with all twelve models resident - one 138-page run
+                # succeeded, another failed after the layout with
+                # UR_RESULT_ERROR_OUT_OF_RESOURCES - so 16 is the default.
+                "RAPID_DOC_LAYOUT_BATCH_SIZE": "16",
+                "RAPID_DOC_OCR_DET_BATCH_SIZE": "32",
+                "RAPID_DOC_OCR_REC_BATCH_SIZE": "128",
+                "RAPID_DOC_TABLE_STRUCTURE_BATCH_SIZE": "64",
+                "RAPID_DOC_TABLE_REC_BATCH_SIZE": "32",
+                "RAPID_DOC_FORMULA_BATCH_SIZE": "32",
+                "RAPID_DOC_OCR_MAX_WH_RATIO": "8",
+            }.items():
+                os.environ.setdefault(k, v)
         self.checkbox_config = checkbox_config or {}
         self.image_config = image_config or {}
 

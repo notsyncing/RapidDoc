@@ -526,6 +526,25 @@ def _page_text_in_bbox(page_dict: Dict, bbox) -> str:
         text for _, text in _text_spans_in_bbox(page_dict, bbox)))
 
 
+def _char_text_in_bbox(page_dict: Dict, bbox) -> str | None:
+    chars = page_dict.get("chars") or ()
+    if not chars:
+        return None
+    x0, y0, x1, y1 = (float(value) for value in bbox)
+    text = []
+    for char in chars:
+        box = getattr(char.get("bbox"), "bbox", char.get("bbox"))
+        if not box or len(box) < 4:
+            continue
+        try:
+            left, top, right, bottom = (float(value) for value in box[:4])
+        except (TypeError, ValueError):
+            continue
+        if x0 <= (left + right) / 2 <= x1 and y0 <= (top + bottom) / 2 <= y1:
+            text.append(str(char.get("char") or ""))
+    return re.sub(r"\s+", "", "".join(text))
+
+
 def _text_spans_in_bbox(page_dict: Dict, bbox):
     """Return (bbox, text) for native spans centred inside a region."""
     x0, y0, x1, y1 = (float(value) for value in bbox)
@@ -629,7 +648,8 @@ def _coverage_text(text: str) -> str:
     return (text or "").translate(_COVERAGE_NORMALISE)
 
 
-def _native_table_text_coverage(page_dict: Dict, table_bbox, html_code: str):
+def _native_table_text_coverage(page_dict: Dict, table_bbox, html_code: str,
+                                char_level: bool = False):
     """Fraction of the table region's native characters the HTML preserves.
 
     A cross-page continuation table can legitimately have one dense cell and
@@ -639,11 +659,19 @@ def _native_table_text_coverage(page_dict: Dict, table_bbox, html_code: str):
     coverage separates "the native parse kept the text" (accept) from "the
     native parse lost it" (fall back).
     """
-    source_text = _coverage_text(_page_text_in_bbox(page_dict, table_bbox))
+    char_text = _char_text_in_bbox(page_dict, table_bbox) if char_level else None
+    source_text = _coverage_text(
+        char_text if char_text is not None else _page_text_in_bbox(page_dict, table_bbox))
     if len(source_text) < 4:
         return None
+    parsed_text = _coverage_text(_visible_html_text(html_code))
+    if char_level:
+        source_text = re.sub(r"\s+", "", source_text)
+        parsed_text = re.sub(r"\s+", "", parsed_text)
+        if len(source_text) < 4:
+            return None
     source = Counter(source_text)
-    parsed = Counter(_coverage_text(_visible_html_text(html_code)))
+    parsed = Counter(parsed_text)
     matched = sum(min(count, parsed[char]) for char, count in source.items())
     return matched / len(source_text)
 
@@ -1100,7 +1128,8 @@ def _native_vertical_table_repair(table_res_dict: Dict, model_html: str) -> str 
     grid_html = _native_vertical_text_table(page_dict, table_bbox)
     if not grid_html:
         return None
-    grid_coverage = _native_table_text_coverage(page_dict, table_bbox, grid_html)
+    grid_coverage = _native_table_text_coverage(
+        page_dict, table_bbox, grid_html, char_level=True)
     if grid_coverage is None or grid_coverage < 0.95:
         return None
     if _native_table_lost_signed_number(page_dict, table_bbox, grid_html):

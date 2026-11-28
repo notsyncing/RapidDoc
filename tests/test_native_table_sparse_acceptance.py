@@ -65,6 +65,35 @@ def test_no_native_text_has_no_coverage():
     assert _native_table_text_coverage({"blocks": []}, BBOX, _sparse_html(TEXT)) is None
 
 
+def test_char_level_coverage_ignores_spans_outside_the_table():
+    page = _vertical_grid_page()
+    page["blocks"] = [{"lines": [{"spans": [{
+        "bbox": (-20.0, -30.0, 520.0, 310.0),
+        "text": "年年度报告全文41" + "".join(
+            str(char["char"]) for char in page["chars"]),
+    }]}]}]
+    bbox = (0.0, 0.0, 500.0, 300.0)
+    grid = _native_vertical_text_table(page, bbox)
+
+    assert _native_table_text_coverage(page, bbox, grid) < 0.95
+    assert _native_table_text_coverage(page, bbox, grid, char_level=True) == 1.0
+
+
+def test_vertical_table_repair_uses_char_level_coverage():
+    page = _vertical_grid_page()
+    page["blocks"] = [{"lines": [{"spans": [{
+        "bbox": (-20.0, -30.0, 520.0, 310.0),
+        "text": "年年度报告全文41" + "".join(
+            str(char["char"]) for char in page["chars"]),
+    }]}]}]
+    res = {"_page_dict": page, "_table_bbox": (0.0, 0.0, 500.0, 300.0)}
+
+    repaired = _native_vertical_table_repair(res, _sparse_html("公司"))
+
+    assert repaired is not None
+    assert "共青城善金谦久创业投资合伙企业" in repaired
+
+
 def test_vertical_text_strip_is_recognised_as_text():
     # One upright character per line at the page edge: a continuation cell,
     # not a table grid.  Each span is roughly square and stacked vertically.

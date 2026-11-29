@@ -8,6 +8,8 @@ parse must be judged by the text it preserves, not only by how many cells are
 empty.
 """
 from rapid_doc.backend.pipeline.analyze_utils import (
+    _native_paragraph_repair,
+    _native_paragraph_text,
     _native_table_lost_signed_number,
     _native_table_text_coverage,
     _native_text_grid_html,
@@ -246,6 +248,55 @@ def test_vertical_text_table_keeps_wrapped_amount_in_one_cell():
     rows, cols = _table_html_grid_shape(html)
     assert rows == 2
     assert cols >= 2
+
+
+def _paragraph_page():
+    text = ("18、湛江市金顺房地产开发有限公司系本集团子公司之联营公司，于2024年7月22日向银行申请贷款，"
+            "公司为前述融资事项提供50%连带责任保证担保，实际担保金额以银行放款金额为准。"
+            "2024年12月31日，本集团提供的实际借款担保余额为人民币0.65亿元。"
+            "19、南京威智置业有限公司系本集团子公司之合营公司，于2020年8月15日向银行申请贷款，"
+            "担保期限为主合同项下债务履行期限届满之日起三年，担保余额为人民币1.48亿元。")
+    rows = [text[index:index + 42] for index in range(0, len(text), 42)]
+    spans = []
+    chars = []
+    for index, row in enumerate(rows):
+        top = 10.0 + index * 14.0
+        spans.append({"bbox": [20.0, top, 480.0, top + 10.0], "text": row})
+        for offset, char in enumerate(row):
+            left = 20.0 + offset * 10.0
+            chars.append({"char": char, "bbox": (left, top, left + 9.0, top + 9.0)})
+    page = {"blocks": [{"lines": [{"spans": spans}]}], "chars": chars}
+    return page, text
+
+
+def test_native_paragraph_text_recognises_wide_text_lines():
+    page, text = _paragraph_page()
+
+    assert _native_paragraph_text(page, BBOX) == text
+
+
+def test_sparse_wired_table_is_repaired_by_native_paragraph():
+    page, text = _paragraph_page()
+    res = {"_page_dict": page, "_table_bbox": BBOX}
+
+    repaired = _native_paragraph_repair(res, _sparse_html("公司"))
+
+    assert repaired is not None
+    assert text in repaired
+    assert repaired.count("<td>") == 1
+
+
+def test_normal_table_is_not_repaired_by_paragraph():
+    page = _grid_page([
+        (5.0, [(5.0, "第一组")]),
+        (40.0, [(5.0, "甲乙"), (105.0, "丙丁"), (205.0, "12")]),
+        (70.0, [(5.0, "戊己"), (105.0, "庚辛"), (205.0, "34")]),
+    ])
+    model_html = ('<table><tr><td>第一组</td></tr><tr><td>甲乙</td><td>丙丁</td>'
+                  '<td>12</td></tr><tr><td>戊己</td><td>庚辛</td><td>34</td></tr></table>')
+    res = {"_page_dict": page, "_table_bbox": (0.0, 0.0, 300.0, 100.0), "table_res": {}}
+
+    assert _native_paragraph_repair(res, model_html) is None
 
 
 def test_table_dash_placeholder_is_not_a_negative_number():

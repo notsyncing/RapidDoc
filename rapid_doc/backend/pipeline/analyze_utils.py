@@ -1145,6 +1145,45 @@ def _native_vertical_table_repair(table_res_dict: Dict, model_html: str) -> str 
     return grid_html
 
 
+def _native_paragraph_text(page_dict: Dict, table_bbox) -> str | None:
+    text = _page_text_in_bbox(page_dict, table_bbox)
+    if len(text) < 200:
+        return None
+    if sum(text.count(mark) for mark in "。；，、") < 6:
+        return None
+    if _native_vertical_text_evidence(page_dict, table_bbox):
+        return None
+    x0, _y0, x1, _y1 = (float(value) for value in table_bbox)
+    table_w = x1 - x0
+    if table_w <= 0:
+        return None
+    runs, _median_height = _native_text_runs(page_dict, table_bbox)
+    if len(runs) < 4:
+        return None
+    wide = sum(1 for run in runs if (run[2] - run[1]) >= 0.5 * table_w)
+    if wide < max(3, int(0.6 * len(runs))):
+        return None
+    return text
+
+
+def _native_paragraph_repair(table_res_dict: Dict, model_html: str) -> str | None:
+    page_dict = table_res_dict.get('_page_dict')
+    table_bbox = table_res_dict.get('_table_bbox')
+    if page_dict is None or table_bbox is None:
+        return None
+    text = _native_paragraph_text(page_dict, table_bbox)
+    if text is None:
+        return None
+    model_coverage = _native_table_text_coverage(page_dict, table_bbox, model_html)
+    if model_coverage is None or model_coverage >= 0.3:
+        return None
+    if _table_html_blank_ratio(model_html) <= 0.8:
+        return None
+    if _native_table_lost_signed_number(page_dict, table_bbox, text):
+        return None
+    return f"<table><tbody><tr><td>{escape(text)}</td></tr></tbody></table>"
+
+
 def _count_uncovered_text_boxes(det_res, ocr_result, min_overlap: float = 0.3):
     """Count detected text boxes that native PDF text extraction did not cover.
 
@@ -1717,8 +1756,11 @@ def _write_table_result(table_res_dict, html_code):
         start = html_code.find('<table>')
         end = html_code.rfind('</table>') + len('</table>')
         html = html_code[start:end]
-        repaired = _native_vertical_text_repair(table_res_dict, html)
-        method = 'native_vertical_text'
+        repaired = _native_paragraph_repair(table_res_dict, html)
+        method = 'native_paragraph'
+        if repaired is None:
+            repaired = _native_vertical_text_repair(table_res_dict, html)
+            method = 'native_vertical_text'
         if repaired is None:
             repaired = _native_vertical_table_repair(table_res_dict, html)
             method = 'native_vertical_table'

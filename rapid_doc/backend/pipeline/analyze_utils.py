@@ -1175,9 +1175,13 @@ def _native_paragraph_repair(table_res_dict: Dict, model_html: str) -> str | Non
     if text is None:
         return None
     model_coverage = _native_table_text_coverage(page_dict, table_bbox, model_html)
-    if model_coverage is None or model_coverage >= 0.3:
+    if model_coverage is None:
         return None
-    if _table_html_blank_ratio(model_html) <= 0.8:
+    blank = _table_html_blank_ratio(model_html)
+    rows, cols = _table_html_grid_shape(model_html)
+    sparse = model_coverage < 0.3 and blank > 0.8
+    wide_grid = rows <= 2 and cols >= 5 and model_coverage < 0.65 and blank > 0.6
+    if not (sparse or wide_grid):
         return None
     if _native_table_lost_signed_number(page_dict, table_bbox, text):
         return None

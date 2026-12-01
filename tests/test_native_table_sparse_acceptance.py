@@ -286,6 +286,20 @@ def test_sparse_wired_table_is_repaired_by_native_paragraph():
     assert repaired.count("<td>") == 1
 
 
+def test_wide_truncated_table_is_repaired_by_native_paragraph():
+    page, text = _paragraph_page()
+    half = text[:len(text) // 2]
+    cells = [half] + [""] * 19
+    model_html = "<table><tr>" + "".join(f"<td>{cell}</td>" for cell in cells) + "</tr></table>"
+    res = {"_page_dict": page, "_table_bbox": BBOX}
+
+    repaired = _native_paragraph_repair(res, model_html)
+
+    assert repaired is not None
+    assert text in repaired
+    assert repaired.count("<td>") == 1
+
+
 def test_normal_table_is_not_repaired_by_paragraph():
     page = _grid_page([
         (5.0, [(5.0, "第一组")]),

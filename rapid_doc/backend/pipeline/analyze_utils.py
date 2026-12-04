@@ -1166,6 +1166,36 @@ def _native_paragraph_text(page_dict: Dict, table_bbox) -> str | None:
     return text
 
 
+def _native_shallow_grid_repair(table_res_dict: Dict, model_html: str) -> str | None:
+    page_dict = table_res_dict.get('_page_dict')
+    table_bbox = table_res_dict.get('_table_bbox')
+    if page_dict is None or table_bbox is None:
+        return None
+    model_coverage = _native_table_text_coverage(page_dict, table_bbox, model_html)
+    if model_coverage is None or model_coverage >= 0.95:
+        return None
+    if _table_html_blank_ratio(model_html) <= 0.6:
+        return None
+    grid_html = _native_text_grid_html(page_dict, table_bbox)
+    if not grid_html:
+        return None
+    grid_coverage = _native_table_text_coverage(
+        page_dict, table_bbox, grid_html, char_level=True)
+    if grid_coverage is None or grid_coverage < 0.95:
+        return None
+    if _native_table_lost_signed_number(page_dict, table_bbox, grid_html):
+        return None
+    grid_rows, grid_cols = _table_html_grid_shape(grid_html)
+    if grid_rows > 2 or grid_cols < 3:
+        return None
+    logger.info(
+        f'native shallow grid replaces model table '
+        f'bbox={tuple(round(float(v), 1) for v in table_bbox)} '
+        f'(coverage {round(model_coverage, 3)} -> {round(grid_coverage, 3)}, '
+        f'blank {round(_table_html_blank_ratio(model_html), 3)}, grid {grid_rows}x{grid_cols})')
+    return grid_html
+
+
 def _native_paragraph_repair(table_res_dict: Dict, model_html: str) -> str | None:
     page_dict = table_res_dict.get('_page_dict')
     table_bbox = table_res_dict.get('_table_bbox')
@@ -1762,6 +1792,9 @@ def _write_table_result(table_res_dict, html_code):
         html = html_code[start:end]
         repaired = _native_paragraph_repair(table_res_dict, html)
         method = 'native_paragraph'
+        if repaired is None:
+            repaired = _native_shallow_grid_repair(table_res_dict, html)
+            method = 'native_shallow_grid'
         if repaired is None:
             repaired = _native_vertical_text_repair(table_res_dict, html)
             method = 'native_vertical_text'

@@ -10,6 +10,7 @@ empty.
 from rapid_doc.backend.pipeline.analyze_utils import (
     _native_paragraph_repair,
     _native_paragraph_text,
+    _native_row_start_grid_repair,
     _native_shallow_grid_repair,
     _native_table_lost_signed_number,
     _native_table_text_coverage,
@@ -316,6 +317,34 @@ def test_shallow_native_grid_replaces_sparse_model_table():
     assert repaired is not None
     assert "任晓涛" in repaired and "邵亚楼" in repaired
     assert _table_html_grid_shape(repaired) == (1, 4)
+
+
+def test_row_start_grid_recovers_incomplete_multirow_table():
+    chars = []
+    spans = []
+    rows = [
+        ("项目一", "说明一", "100.00"),
+        ("项目二", "说明二", "200.00"),
+        ("项目三", "说明三", "300.00"),
+    ]
+    for row_idx, row in enumerate(rows):
+        top = 10.0 + row_idx * 24.0
+        for col, text in enumerate(row):
+            left = 5.0 + col * 150.0
+            spans.append({"bbox": [left, top, left + 120.0, top + 10.0], "text": text})
+            for offset, char in enumerate(text):
+                x = left + offset * 9.0
+                chars.append({"char": char, "bbox": (x, top, x + 8.0, top + 9.0)})
+    page = {"blocks": [{"lines": [{"spans": spans}]}], "chars": chars}
+    model_html = ("<table><tr><td>项目一</td><td>说明一</td><td>100.00</td></tr>"
+                  "<tr><td></td><td></td><td></td></tr></table>")
+    res = {"_page_dict": page, "_table_bbox": (0.0, 0.0, 500.0, 90.0)}
+
+    repaired = _native_row_start_grid_repair(res, model_html)
+
+    assert repaired is not None
+    assert "项目二" in repaired and "300.00" in repaired
+    assert _table_html_grid_shape(repaired)[0] >= 2
 
 
 def test_normal_table_is_not_repaired_by_paragraph():

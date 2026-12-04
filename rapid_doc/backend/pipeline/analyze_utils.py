@@ -1196,6 +1196,70 @@ def _native_shallow_grid_repair(table_res_dict: Dict, model_html: str) -> str | 
     return grid_html
 
 
+def _native_row_start_cuts(runs, table_bbox, median_height):
+    x0, y0, x1, y1 = (float(value) for value in table_bbox)
+    table_w = x1 - x0
+    if table_w <= 0 or median_height <= 0 or not runs:
+        return []
+    left = min(run[1] for run in runs)
+    starts = sorted({round(run[0], 1) for run in runs
+                     if run[1] <= left + 2.0 * median_height})
+    keep = []
+    for start in starts:
+        same_line = [run for run in runs
+                     if abs(run[0] - start) <= 0.6 * median_height]
+        if any(run[1] >= left + 0.2 * table_w for run in same_line):
+            keep.append(start)
+    if len(keep) < 3:
+        return []
+    cuts = [y0]
+    cuts.extend(start - 0.6 * median_height for start in keep
+                if y0 + median_height < start < y1 - median_height)
+    cuts.append(y1)
+    return sorted({round(cut, 2) for cut in cuts})
+
+
+def _native_row_start_grid_repair(table_res_dict: Dict, model_html: str) -> str | None:
+    page_dict = table_res_dict.get('_page_dict')
+    table_bbox = table_res_dict.get('_table_bbox')
+    if page_dict is None or table_bbox is None:
+        return None
+    model_coverage = _native_table_text_coverage(page_dict, table_bbox, model_html)
+    if model_coverage is None or model_coverage >= 0.85:
+        return None
+    if _table_html_blank_ratio(model_html) <= 0.15:
+        return None
+    runs, median_height = _native_text_runs(page_dict, table_bbox)
+    if len(runs) < 8:
+        return None
+    cuts = _native_row_start_cuts(runs, table_bbox, median_height)
+    if len(cuts) < 4:
+        return None
+    grid_html = _native_text_grid_html(page_dict, table_bbox, rules=[],
+                                       row_cuts=cuts, runs=runs)
+    if not grid_html:
+        return None
+    grid_coverage = _native_table_text_coverage(
+        page_dict, table_bbox, grid_html, char_level=True)
+    if grid_coverage is None or grid_coverage < 0.95:
+        return None
+    if _native_table_lost_signed_number(page_dict, table_bbox, grid_html):
+        return None
+    grid_rows, grid_cols = _table_html_grid_shape(grid_html)
+    if grid_rows < 3 or grid_cols < 3:
+        return None
+    model_text_len = len(_visible_html_text(model_html))
+    grid_text_len = len(_visible_html_text(grid_html))
+    if grid_text_len < 1.05 * max(1, model_text_len):
+        return None
+    logger.info(
+        f'native row-start grid replaces model table '
+        f'bbox={tuple(round(float(v), 1) for v in table_bbox)} '
+        f'(coverage {round(model_coverage, 3)} -> {round(grid_coverage, 3)}, '
+        f'blank {round(_table_html_blank_ratio(model_html), 3)}, grid {grid_rows}x{grid_cols})')
+    return grid_html
+
+
 def _native_paragraph_repair(table_res_dict: Dict, model_html: str) -> str | None:
     page_dict = table_res_dict.get('_page_dict')
     table_bbox = table_res_dict.get('_table_bbox')
@@ -1795,6 +1859,9 @@ def _write_table_result(table_res_dict, html_code):
         if repaired is None:
             repaired = _native_shallow_grid_repair(table_res_dict, html)
             method = 'native_shallow_grid'
+        if repaired is None:
+            repaired = _native_row_start_grid_repair(table_res_dict, html)
+            method = 'native_row_start_grid'
         if repaired is None:
             repaired = _native_vertical_text_repair(table_res_dict, html)
             method = 'native_vertical_text'

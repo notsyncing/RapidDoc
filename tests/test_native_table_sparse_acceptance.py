@@ -10,6 +10,7 @@ empty.
 from rapid_doc.backend.pipeline.analyze_utils import (
     _native_paragraph_repair,
     _native_paragraph_text,
+    _native_shallow_grid_repair,
     _native_table_lost_signed_number,
     _native_table_text_coverage,
     _native_text_grid_html,
@@ -298,6 +299,23 @@ def test_wide_truncated_table_is_repaired_by_native_paragraph():
     assert repaired is not None
     assert text in repaired
     assert repaired.count("<td>") == 1
+
+
+def test_shallow_native_grid_replaces_sparse_model_table():
+    rows = [("任晓涛", 5.0), ("黄昊", 105.0), ("杨小雯", 205.0), ("邵亚楼", 305.0)]
+    page = _grid_page([(5.0, [(x, name) for name, x in rows])])
+    page["blocks"] = [{"lines": [{"spans": [
+        {"bbox": [x, 5.0, x + 30.0, 14.0], "text": name}
+        for name, x in rows
+    ]}]}]
+    model_html = "<table><tr><td>任晓涛</td><td></td><td></td><td></td></tr></table>"
+    res = {"_page_dict": page, "_table_bbox": (0.0, 0.0, 400.0, 40.0)}
+
+    repaired = _native_shallow_grid_repair(res, model_html)
+
+    assert repaired is not None
+    assert "任晓涛" in repaired and "邵亚楼" in repaired
+    assert _table_html_grid_shape(repaired) == (1, 4)
 
 
 def test_normal_table_is_not_repaired_by_paragraph():

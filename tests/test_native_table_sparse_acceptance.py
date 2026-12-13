@@ -8,6 +8,7 @@ parse must be judged by the text it preserves, not only by how many cells are
 empty.
 """
 from rapid_doc.backend.pipeline.analyze_utils import (
+    _native_line_grid_repair,
     _native_paragraph_repair,
     _native_paragraph_text,
     _native_row_start_grid_repair,
@@ -345,6 +346,84 @@ def test_row_start_grid_recovers_incomplete_multirow_table():
     assert repaired is not None
     assert "项目二" in repaired and "300.00" in repaired
     assert _table_html_grid_shape(repaired)[0] >= 2
+
+
+def test_line_grid_repairs_vertical_text_cells():
+    chars = []
+    spans = []
+    cells = [
+        (0.0, 0.0, "项目一", True),
+        (100.0, 0.0, "100", False),
+        (0.0, 50.0, "项目二", True),
+        (100.0, 50.0, "200", False),
+    ]
+    for left, top, text, vertical in cells:
+        spans.append({"bbox": [left + 5.0, top + 5.0, left + 90.0, top + 45.0], "text": text})
+        for offset, char in enumerate(text):
+            x = left + 20.0
+            y = top + 10.0 + offset * 14.0 if vertical else top + 20.0
+            if not vertical:
+                x = left + 20.0 + offset * 20.0
+            chars.append({"char": char, "bbox": (x, y, x + 9.0, y + 9.0)})
+    page = {
+        "chars": chars,
+        "blocks": [{"lines": [{"spans": spans}]}],
+        "vector_lines": [
+            {"x1": 0.0, "y1": 50.0, "x2": 300.0, "y2": 50.0},
+            {"x1": 100.0, "y1": 0.0, "x2": 100.0, "y2": 100.0},
+        ],
+    }
+    model_html = ("<table><tr><td>100</td><td></td><td></td></tr>"
+                  "<tr><td></td><td></td><td></td></tr>"
+                  "<tr><td></td><td></td><td></td></tr></table>")
+    res = {"_page_dict": page, "_table_bbox": (0.0, 0.0, 300.0, 100.0)}
+
+    repaired = _native_line_grid_repair(res, model_html)
+
+    assert repaired is not None
+    assert "项目一" in repaired and "项目二" in repaired
+    assert "100" in repaired and "200" in repaired
+
+
+def test_line_grid_rejects_collapsing_meaningful_cells():
+    text = "合计145,932,055.53补充说明"
+    chars = []
+    for offset, char in enumerate(text):
+        x = 10.0 + offset * 9.0
+        chars.append({"char": char, "bbox": (x, 10.0, x + 8.0, 19.0)})
+    page = {
+        "chars": chars,
+        "blocks": [{"lines": [{"spans": [{"bbox": [10.0, 10.0, 290.0, 19.0], "text": text}]}]}],
+        "vector_lines": [],
+    }
+    model_html = ("<table><tr><td>合计</td><td></td><td></td></tr>"
+                  "<tr><td></td><td>145,932,055.53</td><td></td></tr>"
+                  "<tr><td></td><td></td><td></td></tr></table>")
+    res = {"_page_dict": page, "_table_bbox": (0.0, 0.0, 300.0, 40.0)}
+
+    assert _native_line_grid_repair(res, model_html) is None
+
+
+def test_line_grid_allows_single_character_fragments():
+    text = "于签署了"
+    chars = []
+    for offset, char in enumerate(text):
+        y = 5.0 + offset * 14.0
+        chars.append({"char": char, "bbox": (10.0, y, 19.0, y + 9.0)})
+    page = {
+        "chars": chars,
+        "blocks": [{"lines": [{"spans": [{"bbox": [10.0, 5.0, 19.0, 47.0], "text": text}]}]}],
+        "vector_lines": [],
+    }
+    model_html = ("<table><tr><td>于</td><td></td><td></td></tr>"
+                  "<tr><td>签</td><td></td><td></td></tr>"
+                  "<tr><td></td><td></td><td></td></tr></table>")
+    res = {"_page_dict": page, "_table_bbox": (0.0, 0.0, 300.0, 60.0)}
+
+    repaired = _native_line_grid_repair(res, model_html)
+
+    assert repaired is not None
+    assert "于签署了" in repaired
 
 
 def test_normal_table_is_not_repaired_by_paragraph():

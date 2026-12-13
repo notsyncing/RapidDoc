@@ -1331,6 +1331,151 @@ def _native_vertical_table_repair(table_res_dict: Dict, model_html: str) -> str 
     return grid_html
 
 
+def _native_rule_cuts(page_dict: Dict, table_bbox):
+    x0, y0, x1, y1 = (float(value) for value in table_bbox)
+    table_w = x1 - x0
+    table_h = y1 - y0
+    if table_w <= 0 or table_h <= 0:
+        return [], []
+    horizontal = []
+    vertical = []
+    table_page = page_dict.get('_docvortex_table_page')
+    if table_page is not None:
+        for rule in getattr(table_page, 'drawing_lines', ()) or ():
+            box = getattr(rule, 'bbox', None)
+            if not box or len(box) < 4:
+                continue
+            left, top, right, bottom = (float(value) for value in box[:4])
+            orientation = getattr(rule, 'orientation', None)
+            if orientation == 'vertical' or (bottom - top) > (right - left):
+                center = (left + right) / 2.0
+                if (bottom - top) >= 0.5 * table_h and x0 <= center <= x1:
+                    vertical.append(center)
+            else:
+                center = (top + bottom) / 2.0
+                if (right - left) >= 0.6 * table_w and y0 <= center <= y1:
+                    horizontal.append(center)
+    else:
+        for line in page_dict.get('vector_lines') or ():
+            try:
+                xa, ya = float(line['x1']), float(line['y1'])
+                xb, yb = float(line['x2']), float(line['y2'])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if abs(ya - yb) <= 1.0:
+                center = (ya + yb) / 2.0
+                if abs(xb - xa) >= 0.6 * table_w and y0 <= center <= y1:
+                    horizontal.append(center)
+            elif abs(xa - xb) <= 1.0:
+                center = (xa + xb) / 2.0
+                if abs(yb - ya) >= 0.5 * table_h and x0 <= center <= x1:
+                    vertical.append(center)
+    return (sorted({round(value, 2) for value in horizontal}),
+            sorted({round(value, 2) for value in vertical}))
+
+
+def _native_line_grid_html(page_dict: Dict, table_bbox) -> str | None:
+    x0, y0, x1, y1 = (float(value) for value in table_bbox)
+    chars = [char for char in page_dict.get('chars') or ()
+             if str(char.get('char') or '').strip()]
+    if not chars:
+        return None
+    horizontal, vertical = _native_rule_cuts(page_dict, table_bbox)
+    xs = sorted({round(x0, 2), *vertical, round(x1, 2)})
+    ys = sorted({round(y0, 2), *horizontal, round(y1, 2)})
+    if len(xs) < 2 or len(ys) < 2:
+        return None
+    heights = sorted(float(char['bbox'][3]) - float(char['bbox'][1])
+                     for char in chars)
+    median_height = heights[len(heights) // 2]
+    if median_height <= 0:
+        return None
+    rows = []
+    for j in range(len(ys) - 1):
+        cells = []
+        for i in range(len(xs) - 1):
+            cell_chars = []
+            for char in chars:
+                box = char['bbox']
+                cx = (float(box[0]) + float(box[2])) / 2.0
+                cy = (float(box[1]) + float(box[3])) / 2.0
+                if xs[i] <= cx < xs[i + 1] and ys[j] <= cy < ys[j + 1]:
+                    cell_chars.append(char)
+            lines = []
+            for char in sorted(cell_chars, key=lambda value:
+                               (float(value['bbox'][1]) + float(value['bbox'][3])) / 2.0):
+                cy = (float(char['bbox'][1]) + float(char['bbox'][3])) / 2.0
+                if lines and abs(cy - lines[-1][0]) <= 0.6 * median_height:
+                    lines[-1][1].append(char)
+                else:
+                    lines.append((cy, [char]))
+            text = ''.join(
+                str(char.get('char') or '')
+                for _cy, line in lines
+                for char in sorted(line, key=lambda value: float(value['bbox'][0])))
+            cells.append(text)
+        rows.append(cells)
+    rows = [row for row in rows if any(cell.strip() for cell in row)]
+    if not rows:
+        return None
+    columns = [index for index in range(len(rows[0]))
+               if any(row[index].strip() for row in rows)]
+    if not columns:
+        return None
+    rows = [[row[index] for index in columns] for row in rows]
+    return "<table>" + "".join(
+        "<tr>" + "".join(f"<td>{escape(cell)}</td>" for cell in row) + "</tr>"
+        for row in rows) + "</table>"
+
+
+def _html_nonempty_cell_texts(html_code: str):
+    cells = re.findall(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", html_code or "",
+                       flags=re.S | re.I)
+    texts = [_visible_html_text(cell) for cell in cells]
+    return [text for text in texts if text]
+
+
+def _native_line_grid_repair(table_res_dict: Dict, model_html: str) -> str | None:
+    page_dict = table_res_dict.get('_page_dict')
+    table_bbox = table_res_dict.get('_table_bbox')
+    if page_dict is None or table_bbox is None:
+        return None
+    model_coverage = _native_table_text_coverage(page_dict, table_bbox, model_html)
+    if model_coverage is None or model_coverage >= 0.85:
+        return None
+    if _table_html_blank_ratio(model_html) <= 0.4:
+        return None
+    grid_html = _native_line_grid_html(page_dict, table_bbox)
+    if not grid_html:
+        return None
+    grid_coverage = _native_table_text_coverage(
+        page_dict, table_bbox, grid_html, char_level=True)
+    if grid_coverage is None or grid_coverage < 0.95:
+        return None
+    if _native_table_lost_signed_number(page_dict, table_bbox, grid_html):
+        return None
+    model_text_len = len(_visible_html_text(model_html))
+    grid_text_len = len(_visible_html_text(grid_html))
+    if grid_text_len < model_text_len:
+        return None
+    model_cells = _html_nonempty_cell_texts(model_html)
+    grid_cells = _html_nonempty_cell_texts(grid_html)
+    if not grid_cells:
+        return None
+    if len(grid_cells) < len(model_cells):
+        lengths = sorted(len(text) for text in model_cells)
+        median_len = lengths[len(lengths) // 2] if lengths else 0
+        if not (len(grid_cells) == 1 and median_len <= 2):
+            return None
+    grid_rows, grid_cols = _table_html_grid_shape(grid_html)
+    logger.info(
+        f'native rule grid replaces model table '
+        f'bbox={tuple(round(float(v), 1) for v in table_bbox)} '
+        f'(coverage {round(model_coverage, 3)} -> {round(grid_coverage, 3)}, '
+        f'blank {round(_table_html_blank_ratio(model_html), 3)}, grid {grid_rows}x{grid_cols})')
+    return grid_html
+
+
 def _native_paragraph_text(page_dict: Dict, table_bbox) -> str | None:
     text = _page_text_in_bbox(page_dict, table_bbox)
     if len(text) < 200:
@@ -2035,6 +2180,9 @@ def _write_table_result(table_res_dict, html_code):
         if repaired is None:
             repaired = _native_vertical_table_repair(table_res_dict, html)
             method = 'native_vertical_table'
+        if repaired is None:
+            repaired = _native_line_grid_repair(table_res_dict, html)
+            method = 'native_line_grid'
         if repaired is None:
             repaired = _native_text_grid_repair(table_res_dict, html)
             method = 'native_text_grid'

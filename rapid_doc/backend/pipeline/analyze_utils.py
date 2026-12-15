@@ -1550,6 +1550,34 @@ def _native_row_start_cuts(runs, table_bbox, median_height):
     return sorted({round(cut, 2) for cut in cuts})
 
 
+def _native_row_anchor_cuts(runs, table_bbox, median_height):
+    x0, y0, x1, y1 = (float(value) for value in table_bbox)
+    table_w = x1 - x0
+    if table_w <= 0 or median_height <= 0 or not runs:
+        return []
+    anchors = []
+    for center in sorted({round(run[0], 1) for run in runs}):
+        same_line = [run for run in runs if abs(run[0] - center) <= 1.0]
+        right = [run for run in same_line if run[1] >= x0 + 0.25 * table_w]
+        if len(right) >= 2:
+            anchors.append(center)
+    if len(anchors) < 2:
+        return []
+    groups = []
+    for center in anchors:
+        if groups and center - groups[-1][-1] <= 0.8 * median_height:
+            groups[-1].append(center)
+        else:
+            groups.append([center])
+    centers = [sum(group) / len(group) for group in groups]
+    if len(centers) < 2:
+        return []
+    cuts = [y0]
+    cuts.extend((left + right) / 2.0 for left, right in zip(centers, centers[1:]))
+    cuts.append(y1)
+    return sorted({round(cut, 2) for cut in cuts if y0 <= cut <= y1})
+
+
 def _native_row_start_grid_repair(table_res_dict: Dict, model_html: str) -> str | None:
     page_dict = table_res_dict.get('_page_dict')
     table_bbox = table_res_dict.get('_table_bbox')
@@ -1563,13 +1591,18 @@ def _native_row_start_grid_repair(table_res_dict: Dict, model_html: str) -> str 
     runs, median_height = _native_text_runs(page_dict, table_bbox)
     if len(runs) < 8:
         return None
-    cuts = _native_row_start_cuts(runs, table_bbox, median_height)
-    if len(cuts) < 4:
+    candidates = []
+    for cuts in (_native_row_start_cuts(runs, table_bbox, median_height),
+                 _native_row_anchor_cuts(runs, table_bbox, median_height)):
+        if len(cuts) < 4:
+            continue
+        candidate = _native_text_grid_html(page_dict, table_bbox, rules=[],
+                                           row_cuts=cuts, runs=runs)
+        if candidate:
+            candidates.append(candidate)
+    if not candidates:
         return None
-    grid_html = _native_text_grid_html(page_dict, table_bbox, rules=[],
-                                       row_cuts=cuts, runs=runs)
-    if not grid_html:
-        return None
+    grid_html = max(candidates, key=lambda value: _table_html_grid_shape(value)[0])
     grid_coverage = _native_table_text_coverage(
         page_dict, table_bbox, grid_html, char_level=True)
     if grid_coverage is None or grid_coverage < 0.95:
@@ -2172,6 +2205,9 @@ def _write_table_result(table_res_dict, html_code):
             repaired = _native_shallow_grid_repair(table_res_dict, html)
             method = 'native_shallow_grid'
         if repaired is None:
+            repaired = _native_line_grid_repair(table_res_dict, html)
+            method = 'native_line_grid'
+        if repaired is None:
             repaired = _native_row_start_grid_repair(table_res_dict, html)
             method = 'native_row_start_grid'
         if repaired is None:
@@ -2180,9 +2216,6 @@ def _write_table_result(table_res_dict, html_code):
         if repaired is None:
             repaired = _native_vertical_table_repair(table_res_dict, html)
             method = 'native_vertical_table'
-        if repaired is None:
-            repaired = _native_line_grid_repair(table_res_dict, html)
-            method = 'native_line_grid'
         if repaired is None:
             repaired = _native_text_grid_repair(table_res_dict, html)
             method = 'native_text_grid'

@@ -11,6 +11,7 @@ from rapid_doc.backend.pipeline.analyze_utils import (
     _native_line_grid_repair,
     _native_paragraph_repair,
     _native_paragraph_text,
+    _native_row_anchor_cuts,
     _native_row_start_grid_repair,
     _native_shallow_grid_repair,
     _native_table_lost_signed_number,
@@ -346,6 +347,19 @@ def test_row_start_grid_recovers_incomplete_multirow_table():
     assert repaired is not None
     assert "项目二" in repaired and "300.00" in repaired
     assert _table_html_grid_shape(repaired)[0] >= 2
+
+
+def test_row_anchor_cuts_align_wrapped_label_rows():
+    runs = []
+    for row, center in enumerate((30.0, 90.0, 150.0)):
+        for offset in (-15.0, 0.0, 15.0):
+            runs.append((center + offset, 5.0, 60.0, f"第{row}行标签"))
+        runs.append((center, 150.0, 200.0, "100.00"))
+        runs.append((center, 250.0, 300.0, "200.00"))
+
+    cuts = _native_row_anchor_cuts(runs, (0.0, 0.0, 400.0, 200.0), 10.0)
+
+    assert cuts == [0.0, 60.0, 120.0, 200.0]
 
 
 def test_line_grid_repairs_vertical_text_cells():

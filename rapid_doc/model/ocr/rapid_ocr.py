@@ -47,6 +47,28 @@ DEFAULT_SEAL_DEBUG_DIR = os.path.join(
     'seal_ocr_debug',
 )
 
+class _NullRapidOcrSession:
+    """Placeholder for RapidOCR's session during sycl model construction.
+
+    RapidOCR builds ONNX Runtime sessions eagerly; in the sycl path they are
+    immediately replaced by SyclOcrSession, so creating them only costs model
+    load time and memory.  This session keeps RapidOCR's preprocessing and
+    character metadata setup while skipping the runtime session.
+    """
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def have_key(self, key="character"):
+        return False
+
+    def get_character_list(self, key="character"):
+        return []
+
+    def get_dict_key_url(self, info):
+        return None
+
+
 class RapidOcrModel(object):
     def __init__(self, det_db_box_thresh=0.5, lang=None, ocr_config=None, use_dilation=False, det_db_unclip_ratio=1.8, enable_merge_det_boxes=True, is_seal=False):
         ocr_config = dict(ocr_config or {})
@@ -88,11 +110,11 @@ class RapidOcrModel(object):
         sycl_device = (ocr_config or {}).get("sycl_device", "GPU")
         rapid_doc_dir = Path(os.path.abspath(__file__)).parent.parent.parent
         # CPU 上优先使用 OpenVINO（如果可用且用户未指定 engine_type）
-        if device.startswith('cpu') and check_openvino() and not engine_type:
+        if device.startswith('cpu') and not engine_type and check_openvino():
             default_params["Det.engine_type"] = EngineType.OPENVINO
             default_params["Rec.engine_type"] = EngineType.OPENVINO
         # OpenVINO GPU 自动路径（当 MINERU_DEVICE_MODE=openvino_gpu 时）
-        if device == 'openvino_gpu' and check_openvino(target_device="GPU") and not engine_type:
+        if device == 'openvino_gpu' and not engine_type and check_openvino(target_device="GPU"):
             default_params["Det.engine_type"] = EngineType.OPENVINO
             default_params["Rec.engine_type"] = EngineType.OPENVINO
             default_params["Det.device"] = "GPU"
@@ -175,14 +197,14 @@ class RapidOcrModel(object):
             default_params['Det.use_dilation'] = False
             default_params['Det.ocr_version'] = OCRVersion.PPOCRV4
             # default_params['Rec.ocr_version'] = OCRVersion.PPOCRV4 #印章使用v4的rec模型效果更好
-            if device == 'openvino_gpu' and check_openvino(target_device="GPU") and not engine_type:
+            if device == 'openvino_gpu' and not engine_type and check_openvino(target_device="GPU"):
                 default_params["Det.engine_type"] = EngineType.OPENVINO
                 default_params["Rec.engine_type"] = EngineType.OPENVINO
                 default_params["Det.device"] = "GPU"
                 default_params["Rec.device"] = "GPU"
                 default_params["Cls.engine_type"] = EngineType.OPENVINO
                 default_params["Cls.device"] = "GPU"
-            elif device.startswith('cpu') and check_openvino() and not engine_type:
+            elif device.startswith('cpu') and not engine_type and check_openvino():
                 default_params["Det.engine_type"] = EngineType.OPENVINO
                 default_params["Rec.engine_type"] = EngineType.OPENVINO
             else:
@@ -201,13 +223,34 @@ class RapidOcrModel(object):
                 default_params["Rec.rec_keys_path"] = v6_dict_path
             self.enable_merge_det_boxes = False
 
-        self.ocr_engine = RapidOCR(params=default_params)
+        if any(default_params.get(f"{task}.engine_type") == EngineType.OPENVINO
+               for task in ("Det", "Rec", "Cls")):
+            from rapid_doc.model.ocr.ocr_patch import patch_openvino_ocr
+            patch_openvino_ocr()
+        patched_engines = []
+        if sycl_engine:
+            try:
+                import rapidocr.ch_ppocr_det.main as _det_mod
+                import rapidocr.ch_ppocr_rec.main as _rec_mod
+                import rapidocr.ch_ppocr_cls.main as _cls_mod
+                for mod in (_det_mod, _rec_mod, _cls_mod):
+                    if hasattr(mod, "get_engine"):
+                        patched_engines.append((mod, mod.get_engine))
+                        mod.get_engine = lambda _engine_type: _NullRapidOcrSession
+            except Exception:
+                patched_engines = []
+        try:
+            self.ocr_engine = RapidOCR(params=default_params)
+        finally:
+            for mod, fn in patched_engines:
+                mod.get_engine = fn
         # RapidOCR 3.10+ loads adapters lazily. This wrapper calls Det/Rec
         # directly, so load both before replacing sessions or reading metadata.
-        for task in ("det", "rec"):
-            load_model = getattr(self.ocr_engine, f"_load_{task}_model", None)
-            if callable(load_model) and getattr(self.ocr_engine, f"text_{task}", None) is None:
-                load_model()
+        if not sycl_engine:
+            for task in ("det", "rec"):
+                load_model = getattr(self.ocr_engine, f"_load_{task}_model", None)
+                if callable(load_model) and getattr(self.ocr_engine, f"text_{task}", None) is None:
+                    load_model()
         if device.split(":")[0] in ("auto", "cuda", "dml", "directml", "webgpu"):
             from rapid_doc.model.ocr.gpu_session import install_gpu_sessions
 

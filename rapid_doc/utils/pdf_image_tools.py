@@ -31,7 +31,7 @@ import multiprocessing
 
 DEFAULT_PDF_IMAGE_DPI = 200
 DEFAULT_MAX_PDF_RENDER_PROCESSES = 8
-DEFAULT_MIN_PAGES_PER_RENDER_PROCESS = 4
+DEFAULT_MIN_PAGES_PER_RENDER_PROCESS = 2
 
 _pdf_render_executor = None
 _pdf_render_executor_lock = threading.Lock()
@@ -197,7 +197,7 @@ def load_images_from_pdf(
         end_page_id=None,
         image_type=ImageType.PIL,
         timeout=None,
-        threads=4,
+        threads=8,
 ):
     """带超时控制的 PDF 转图片函数,支持多进程加速
 
@@ -424,7 +424,7 @@ def cut_image(span, ori_image_list, extract_original_image, extract_original_ima
 
     if crop_img.width <= 0 or crop_img.height <= 0:
         raise ValueError("empty image crop")
-    img_bytes = image_to_bytes(crop_img, image_format="PNG", compress_level=3)
+    img_bytes = image_to_bytes(crop_img, image_format="PNG", compress_level=1)
     if not img_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
         raise ValueError("invalid encoded PNG")
     image_writer.write(img_hash256_path, img_bytes)
@@ -502,6 +502,7 @@ def get_ori_image(
         max_depth: int = 15,
         render: bool = True,
         scale_to_original: bool = True,
+        decode: bool = True,
 ) -> list:
     """
     从 PDF 中提取所有原始图片
@@ -510,6 +511,7 @@ def get_ori_image(
         max_depth: 搜索嵌套图像的最大层数
         render: 是否渲染图像（考虑 mask / 变换矩阵）
         scale_to_original: 渲染时是否缩放到原始分辨率
+        decode: 是否解码图像像素；调用方只需要 bbox 元数据时可关闭
     """
     with PyPDFium2Parser.lock:
         images = list(
@@ -543,28 +545,31 @@ def get_ori_image(
 
                 bbox = [new_x1, new_y1, new_x2, new_y2]
             # ❶ 检查是否支持 scale_to_original 参数
-            from inspect import signature
-            sig = signature(image.get_bitmap)
-            kwargs = {}
-            if "render" in sig.parameters:
-                kwargs["render"] = render
-            if "scale_to_original" in sig.parameters:
-                kwargs["scale_to_original"] = scale_to_original
-            with PyPDFium2Parser.lock:
-                bitmap = image.get_bitmap(**kwargs)
-                # PIL 对象必须脱离 PdfBitmap 的 native 缓冲区后才能关闭 bitmap。
-                pil_image = bitmap.to_pil().copy()
+            if decode:
+                from inspect import signature
+                sig = signature(image.get_bitmap)
+                kwargs = {}
+                if "render" in sig.parameters:
+                    kwargs["render"] = render
+                if "scale_to_original" in sig.parameters:
+                    kwargs["scale_to_original"] = scale_to_original
+                with PyPDFium2Parser.lock:
+                    bitmap = image.get_bitmap(**kwargs)
+                    # PIL 对象必须脱离 PdfBitmap 的 native 缓冲区后才能关闭 bitmap。
+                    pil_image = bitmap.to_pil().copy()
         except Exception:
             pass
         finally:
             close_pdfium_child(bitmap)
             close_pdfium_child(image)
-        if bbox and pil_image:
-            images_list.append({
+        if bbox and (pil_image or not decode):
+            item = {
                 "uuid": str(uuid.uuid4()),
                 "bbox": bbox,
-                "pil_image": pil_image,
-            })
+            }
+            if pil_image is not None:
+                item["pil_image"] = pil_image
+            images_list.append(item)
     return images_list
 
 def save_table_fill_image(layout_dets: list[dict], table_fill_image_list: list[dict], page_img_md5, page_num, image_writer: FileBasedDataWriter):
@@ -598,7 +603,7 @@ def save_table_fill_image(layout_dets: list[dict], table_fill_image_list: list[d
                 # 新版本生成平铺路径
                 img_hash256_path = f"{str_sha256(img_path)}.png"
                 # img_hash256_path = f'{img_path}.png'
-                img_bytes = image_to_bytes(pil_image, image_format="PNG", compress_level=3)
+                img_bytes = image_to_bytes(pil_image, image_format="PNG", compress_level=1)
                 image_writer.write(img_hash256_path, img_bytes)
 
                 image_dir = str(os.path.basename(image_writer._parent_dir))

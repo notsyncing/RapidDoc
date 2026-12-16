@@ -3,9 +3,10 @@
 批量分析模块
 """
 import copy
+import difflib
 import os
 import re
-from html import escape
+from html import escape, unescape
 from typing import List, Dict, Tuple
 from collections import Counter, defaultdict
 from functools import lru_cache
@@ -666,7 +667,7 @@ def _probe_table_direction(table, page, scale, manager, ocr_model, table_config,
     if uniform_det_size is not None:
         tgt_h, tgt_w = uniform_det_size
         h, w = det_image.shape[:2]
-        if h < tgt_h or w < tgt_w:
+        if h <= tgt_h and w <= tgt_w and (h < tgt_h or w < tgt_w):
             padded = np.ones((tgt_h, tgt_w, 3), dtype=np.uint8) * 255
             padded[:h, :w] = det_image
             det_image = padded
@@ -1637,9 +1638,12 @@ def _native_paragraph_repair(table_res_dict: Dict, model_html: str) -> str | Non
         return None
     blank = _table_html_blank_ratio(model_html)
     rows, cols = _table_html_grid_shape(model_html)
+    model_text = _visible_html_text(model_html)
     sparse = model_coverage < 0.3 and blank > 0.8
     wide_grid = rows <= 2 and cols >= 5 and model_coverage < 0.65 and blank > 0.6
-    if not (sparse or wide_grid):
+    reordered_grid = (rows <= 2 and cols >= 3
+                      and difflib.SequenceMatcher(None, text, model_text).ratio() < 0.85)
+    if not (sparse or wide_grid or reordered_grid):
         return None
     if _native_table_lost_signed_number(page_dict, table_bbox, text):
         return None
@@ -2027,7 +2031,7 @@ def _run_batched_table_inference(table_config, batch_data: List[tuple]):
     if not batch_data:
         return
 
-    model_type = table_config.get("model_type", "UNET_SLANET_PLUS")
+    model_type = table_config.get("model_type", "LYNXTSR")
     is_combined = str(model_type) in ["UNET_SLANET_PLUS", "UNET_SLANET1M", "UNET_UNITABLE"]
 
     def _batch_htmls(entries, attr_name):
@@ -2148,6 +2152,51 @@ def _run_batched_table_inference(table_config, batch_data: List[tuple]):
                 _fallback_table_to_text(entry[0], entry[2])
 
         for entry in special_entries:
+            html_code = entry[1].predict(**entry[2])
+            if not _write_table_result(entry[0], html_code):
+                _fallback_table_to_text(entry[0], entry[2])
+        return
+
+    if not is_combined:
+        batchable, special = [], []
+        for entry in batch_data:
+            table_res_dict, table_model, pk = entry
+            can_batch = (
+                getattr(table_model, "table_model", None) is not None
+                and not pk.get("fill_image_res")
+                and not pk.get("mfd_res")
+                and not pk.get("vector_lines")
+                and not getattr(table_model, "fallback_model_type", None)
+                and not getattr(table_model, "fallback_to_text", False)
+            )
+            if can_batch:
+                batchable.append(entry)
+            else:
+                special.append(entry)
+        if batchable:
+            model = batchable[0][1]
+            imgs, ocrs = [], []
+            for entry in batchable:
+                pk = entry[2]
+                image = np.asarray(pk["image"])
+                if image.ndim == 3 and image.shape[2] == 3:
+                    image = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+                ocr = pk.get("ocr_result") or [[], [], []]
+                if getattr(model, "model_type", None) in (
+                        ModelType.TABLE_TRANSFORMER, ModelType.LYNXTSR):
+                    ocr = [ocr[0], [unescape(str(t)) for t in ocr[1]], ocr[2]]
+                imgs.append(image)
+                ocrs.append(ocr)
+            bs = min(len(imgs), get_env_batch_size("RAPID_DOC_TABLE_STRUCTURE_BATCH_SIZE", 16))
+            try:
+                htmls = model.table_model(imgs, ocrs, batch_size=bs).pred_htmls
+            except Exception:
+                htmls = [entry[1].predict(**entry[2]) for entry in batchable]
+            for entry, html_code in zip(batchable, htmls):
+                normalized = normalize_table_html_cell_text(html_code) if html_code else None
+                if not _write_table_result(entry[0], normalized):
+                    _fallback_table_to_text(entry[0], entry[2])
+        for entry in special:
             html_code = entry[1].predict(**entry[2])
             if not _write_table_result(entry[0], html_code):
                 _fallback_table_to_text(entry[0], entry[2])

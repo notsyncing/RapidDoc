@@ -1,5 +1,6 @@
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Tuple
 from PIL import Image
 from loguru import logger
@@ -79,8 +80,11 @@ def _apply_engine_env(layout_config, ocr_config, formula_config, table_config):
     layout_config["engine_type"] = LayoutEngineType.SYCL_INFER
     layout_cfg = dict(layout_config.get("engine_cfg") or {})
     layout_cfg.setdefault("device", device)
-    # The detector's third output is the [N, 200, 200] int32 mask stack.
-    if os.getenv("RAPID_DOC_LAYOUT_MASK_U8", "1") != "0":
+    # Only the V2/V3 detector's third output is the [N, 200, 200] int32 mask
+    # stack; V4's is the int64 query-index vector.
+    layout_model_type = str(layout_config.get("model_type") or "").lower()
+    if (layout_model_type in ("pp_doclayoutv2", "pp_doclayoutv3")
+            and os.getenv("RAPID_DOC_LAYOUT_MASK_U8", "1") != "0"):
         layout_cfg.setdefault("output_modes", {"2": "u8"})
     layout_config["engine_cfg"] = layout_cfg
 
@@ -222,7 +226,15 @@ def doc_analyze(
     ocr_enabled_list = []
     use_docvortex_layout = get_docvortex_mode(layout_config) != "off"
     use_docvortex_table = use_docvortex_table_rules(table_config)
+    need_original_pixels = bool(
+        (image_config or {}).get("extract_original_image", False)
+        or (table_config or {}).get("extract_original_image", False)
+    )
     for pdf_idx, pdf_bytes in enumerate(pdf_bytes_list):
+        render_pool = ThreadPoolExecutor(max_workers=1)
+        render_future = render_pool.submit(
+            load_images_from_pdf, pdf_bytes, image_type=ImageType.PIL
+        )
         strategies = page_strategies_list[pdf_idx] if page_strategies_list else None
         _ocr_enable = False
         page_ocr_enabled = None
@@ -253,7 +265,8 @@ def doc_analyze(
 
         # 收集每个数据集中的页面
         # load_images_start = time.time()
-        images_list, pdf_doc_list = load_images_from_pdf(pdf_bytes, image_type=ImageType.PIL)
+        images_list, pdf_doc_list = render_future.result()
+        render_pool.shutdown(wait=False)
         # load_images_time = round(time.time() - load_images_start, 2)
         # speed = len(images_list) / (load_images_time + 1e-6)
         # logger.info(f"load images cost: {round(load_images_time, 4)}, speed: {round(speed, 3)} images/s")
@@ -297,7 +310,9 @@ def doc_analyze(
                         from rapid_doc.utils.pdf_text_tool import get_page_vector_lines
                         page_dict['vector_lines'] = get_page_vector_lines(pdf_page)
                     if page_dict['blocks']:
-                        page_dict['ori_image_list'] = get_ori_image(pdf_page) # 从 PDF 中提取所有原始图片
+                        page_dict['ori_image_list'] = get_ori_image(
+                            pdf_page, decode=need_original_pixels
+                        ) # 从 PDF 中提取所有原始图片；默认仅取 bbox 元数据
                     else:
                         page_dict['ori_image_list'] = [] # 提取不到文字视为扫描版，不需要提取图片
                     all_pdf_dict.append(page_dict)

@@ -123,6 +123,16 @@ def _candidates() -> List[str]:
     build = os.environ.get("SYCL_INFER_BUILD")
     if build:
         out.append(str(Path(build) / "libsycl_infer_onnx.so.1.0.0"))
+    try:
+        import sycl_infer as _sycl_infer
+        package_lib = Path(_sycl_infer.__file__).resolve().parent / "_lib"
+        for name in ("libsycl_infer_onnx.so.1.0.0", "libsycl_infer_onnx.so.1",
+                     "libsycl_infer_onnx.so"):
+            candidate = package_lib / name
+            if candidate.exists():
+                out.append(str(candidate))
+    except Exception:
+        pass
     # Sibling checkout used by this workspace; a deployment sets the env var.
     here = Path(__file__).resolve()
     for parent in here.parents:

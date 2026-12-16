@@ -59,8 +59,6 @@ class _CudaFeatureBindings:
 class LynxTSRRecognition:
     def __init__(self, cfg):
         engine = EngineType(cfg.get("engine_type") or EngineType.ONNXRUNTIME)
-        if engine != EngineType.ONNXRUNTIME:
-            raise ValueError("LynxTSR requires ONNX Runtime")
         paths = cfg["model_dir_or_path"]
         if not isinstance(paths, dict):
             directory = Path(paths)
@@ -71,7 +69,31 @@ class LynxTSRRecognition:
             raise ValueError("LynxTSR requires eyes_splitter and head model paths")
 
         factory = get_engine(engine)
-        options = dict(cfg["engine_cfg"])
+        options = dict(cfg["engine_cfg"] or {})
+        if engine == EngineType.SYCL_INFER:
+            options["copy_outputs"] = True
+            options.pop("lynxtsr_cuda_graph", None)
+            self.splitter = factory({
+                **cfg, "engine_type": engine, "engine_cfg": dict(options),
+                "model_dir_or_path": paths["eyes_splitter"],
+            })
+            self.merger = factory({
+                **cfg, "engine_type": engine, "engine_cfg": dict(options),
+                "model_dir_or_path": paths["head"],
+            })
+            if (tuple(self.splitter.get_input_names()) != ("canvas",)
+                    or tuple(self.splitter.get_output_names()) != _SPLITTER_OUTPUTS):
+                raise ValueError("Expected the released LynxTSR FP32 splitter")
+            if (tuple(self.merger.get_input_names()) != ("f0", "f1", "boxes")
+                    or tuple(self.merger.get_output_names()) != ("cell", "row")):
+                raise ValueError("Expected the released LynxTSR head")
+            self.sycl = True
+            self.cuda = None
+            self.lock = Lock()
+            return
+        if engine != EngineType.ONNXRUNTIME:
+            raise ValueError("LynxTSR requires ONNX Runtime or sycl_infer")
+
         capture = options.pop("lynxtsr_cuda_graph", False)
         options["cuda_ep_cfg.enable_cuda_graph"] = "0"
 
@@ -114,22 +136,14 @@ class LynxTSRRecognition:
                 self.splitter, self.cuda = open_splitter()
         else:
             self.splitter, self.cuda = open_splitter()
+        self.sycl = False
         self.lock = Lock()
 
-    def detect_grid(self, image, pool):
-        height, width = image.shape[:2]
-        if not height or not width:
-            raise ValueError("LynxTSR requires a nonempty table image")
-        canvas = np.empty((1, _SIZE, _SIZE, 3), dtype=np.uint8)
-        down, across = glue.canvas_into(image, canvas[0])
-        text = pool.submit(glue.text_map, canvas[0], (height, width))
-        if self.cuda:
-            row_scores, column_scores, count = self.cuda.split(canvas)
-        else:
-            row_scores, column_scores, count, f0, f1 = self.splitter.run(None, {"canvas": canvas})
-        row_scores[0, down:] = -1e9
-        row_cuts = glue.row_cuts(row_scores[0])
-        column_cuts = glue.column_cuts(column_scores[0], across, count[0].argmax(), text.result())
+    def _finish_grid(self, height, width, down, across, text,
+                     row_scores, column_scores, count, f0, f1):
+        row_scores[down:] = -1e9
+        row_cuts = glue.row_cuts(row_scores)
+        column_cuts = glue.column_cuts(column_scores, across, count.argmax(), text)
         scale = glue.CANVAS / max(height, width)
         ye = [0.0] + [(q + 0.5) * glue.BAND for q in row_cuts] + [height * scale]
         xe = [0.0] + [(q + 0.5) * glue.BAND for q in column_cuts] + [width * scale]
@@ -141,17 +155,70 @@ class LynxTSRRecognition:
             boxes = glue.cell_boxes(xe, ye)
             if self.cuda:
                 scores, row = self.cuda.merge(boxes)
+            elif self.sycl:
+                scores, row = self.merger.run({"f0": f0, "f1": f1, "boxes": boxes})
             else:
                 scores, row = self.merger.run(None, {"f0": f0, "f1": f1, "boxes": boxes})
             grid, rows, columns = glue.printer(scores, row)
         return grid, [ye[q] / scale for q in rows] + [ye[-1] / scale], [
             xe[q] / scale for q in columns] + [xe[-1] / scale]
 
+    def detect_grid(self, image, pool):
+        height, width = image.shape[:2]
+        if not height or not width:
+            raise ValueError("LynxTSR requires a nonempty table image")
+        canvas = np.empty((1, _SIZE, _SIZE, 3), dtype=np.uint8)
+        down, across = glue.canvas_into(image, canvas[0])
+        text = pool.submit(glue.text_map, canvas[0], (height, width))
+        if self.cuda:
+            row_scores, column_scores, count = self.cuda.split(canvas)
+        elif self.sycl:
+            row_scores, column_scores, count, f0, f1 = self.splitter.run({"canvas": canvas})
+            row_scores, column_scores, count = row_scores[0], column_scores[0], count[0]
+        else:
+            row_scores, column_scores, count, f0, f1 = self.splitter.run(None, {"canvas": canvas})
+        if not self.sycl:
+            row_scores, column_scores, count = row_scores[0], column_scores[0], count[0]
+        return self._finish_grid(height, width, down, across, text.result(),
+                                 row_scores, column_scores, count, f0, f1)
+
     def __call__(self, images, ocr_results, *, token_cells=None,
                  cross_cell_ocr=None, protected_token_count=0):
         if len(images) != len(ocr_results):
             raise ValueError("LynxTSR image/OCR batch length mismatch")
         htmls, boxes, logic = [], [], []
+        if self.sycl and len(images) > 1:
+            canvases, geometry, text_futures = [], [], []
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                for image in images:
+                    height, width = image.shape[:2]
+                    if not height or not width:
+                        raise ValueError("LynxTSR requires a nonempty table image")
+                    canvas = np.empty((1, _SIZE, _SIZE, 3), dtype=np.uint8)
+                    down, across = glue.canvas_into(image, canvas[0])
+                    canvases.append(canvas[0])
+                    geometry.append((height, width, down, across))
+                    text_futures.append(pool.submit(glue.text_map, canvas[0], (height, width)))
+                with self.lock:
+                    batch = np.stack(canvases, axis=0)
+                    row_scores, column_scores, count, f0, f1 = self.splitter.run(
+                        {"canvas": batch})
+                for image, ocr, shape, text_future in zip(images, ocr_results, geometry, text_futures):
+                    height, width, down, across = shape
+                    grid, rows, columns = self._finish_grid(
+                        height, width, down, across, text_future.result(),
+                        row_scores[len(htmls)], column_scores[len(htmls)], count[len(htmls)],
+                        f0[len(htmls):len(htmls) + 1], f1[len(htmls):len(htmls) + 1])
+                    cells = build_cells(grid, rows, columns, ocr_to_tokens(ocr))
+                    if cross_cell_ocr is not None:
+                        refine_cell_text(image, cells, rows, columns, ocr, cross_cell_ocr,
+                                         protected_token_count)
+                    html, cell_boxes, points = cells_to_result(
+                        cells, (image.shape[1], image.shape[0]), token_cells)
+                    htmls.append(html)
+                    boxes.append(cell_boxes)
+                    logic.append(points)
+            return htmls, boxes, logic
         with ThreadPoolExecutor(max_workers=1) as pool:
             for image, ocr in zip(images, ocr_results):
                 with self.lock:

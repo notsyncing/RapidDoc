@@ -412,7 +412,6 @@ def apply_ocr_patch():
         return
     patch_text_detector()
     patch_torch_ocr()
-    patch_openvino_ocr()
     patch_seal_det()
     patch_word_box()
     _patches_applied = True

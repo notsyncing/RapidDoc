@@ -115,6 +115,8 @@ def _native_table_boundary_lines(lines, regions, tables):
         overlapping = [(bounds, item) for bounds, item in tables if _covered(box, [bounds])]
         if not overlapping:
             continue
+        if any(_covered(bounds, [box]) for bounds, _item in overlapping):
+            continue
         key = _table_text_key(text)
         if key and all(
             (top < bounds[1] < bottom or top < bounds[3] < bottom)
@@ -484,9 +486,12 @@ def recover_unread_body_lines(scanned_pages, recognize, ocr_config):
         protected = [_bounds(item["poly"]) for item in layout
                      if item["category_id"] not in (CategoryId.Text, CategoryId.ImageBody,
                                                     CategoryId.OcrText, CategoryId.LowScoreText)]
+        media = [_bounds(item["poly"]) for item in layout
+                 if item["category_id"] in (CategoryId.ImageBody, CategoryId.TableBody)]
         by_owner = {}
         for box, points in lines:
             if (_covered(box, protected) or _covered(box, read)
+                    or any(_covered(box, [region]) for region in media)
                     or _conflicts_with_recognized(box, layout)):
                 continue
             # A full-page line may include a fragment already read by the crop.

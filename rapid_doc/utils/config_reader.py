@@ -81,6 +81,11 @@ def get_device():
     if device_mode is not None:
         return device_mode
 
+    engine = (os.getenv("RAPID_DOC_ENGINE") or "").strip().lower().replace("-", "_")
+    if engine in ("sycl_infer", "sycl_infer_onnx"):
+        sycl_device = (os.getenv("SYCL_INFER_ONNX_DEVICE") or "GPU").strip().lower()
+        return "cpu" if sycl_device.startswith("cpu") else "gpu"
+
     # Auto-detect OpenVINO GPU — prefer it over CUDA for Intel GPUs
     try:
         openvino_ = import_package("openvino")

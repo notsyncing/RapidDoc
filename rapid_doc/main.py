@@ -107,23 +107,23 @@ class RapidDoc:
         engine = inference_engine or os.getenv("RAPID_DOC_ENGINE")
         if engine and str(engine).lower().replace("-", "_") in (
                 "sycl_infer", "sycl_infer_onnx"):
+            os.environ.setdefault("RAPID_DOC_ENGINE", "sycl-infer")
+            os.environ.setdefault("SYCL_INFER_ONNX_DEVICE", str(sycl_device))
             from rapid_doc.model.formula.rapid_formula_self import EngineType as FormulaEngine
             from rapid_doc.model.layout.rapid_layout_self import EngineType as LayoutEngine
             from rapid_doc.model.table.rapid_table_self import EngineType as TableEngine
 
             self.layout_config = dict(self.layout_config)
             self.layout_config["engine_type"] = LayoutEngine.SYCL_INFER
+            layout_model_type = str(self.layout_config.get("model_type") or "").lower()
+            legacy_mask_output = layout_model_type in ("pp_doclayoutv2", "pp_doclayoutv3")
             self.layout_config["engine_cfg"] = {
                 **dict(self.layout_config.get("engine_cfg") or {}),
                 "device": sycl_device,
-                # The detector's third output is the instance-mask stack,
-                # [N, 200, 200] int32 - 48 MB for a page and 768 MB for a
-                # 16-page batch.  The pipeline immediately truncates every
-                # mask to a byte (`mask.astype(np.uint8)`, then its contours),
-                # so the device casts it and 4x fewer bytes cross the bus.
-                # Values are 0/1, so the byte is exact.
                 "output_modes": ({"2": "u8"}
-                                 if os.getenv("RAPID_DOC_LAYOUT_MASK_U8", "1") != "0" else {}),
+                                 if legacy_mask_output
+                                 and os.getenv("RAPID_DOC_LAYOUT_MASK_U8", "1") != "0"
+                                 else {}),
             }
             self.formula_config = dict(self.formula_config)
             # Formula runs on the same sycl engine as every other stage.  The

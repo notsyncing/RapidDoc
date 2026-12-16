@@ -73,11 +73,14 @@ class AtomModelSingleton:
         if atom_model_name in [AtomicModel.Layout]:
             key = (atom_model_name, make_hashable(kwargs.get('layout_config', None)))
         elif atom_model_name in [AtomicModel.OCR]:
+            ocr_config = kwargs.get('ocr_config', None)
+            if isinstance(ocr_config, dict) and ocr_config.get('custom_model') is None:
+                ocr_config = {k: v for k, v in ocr_config.items() if k != 'custom_model'}
             key = (
                 atom_model_name,
-                make_hashable(kwargs.get('ocr_config', None)),
+                make_hashable(ocr_config),
                 kwargs.get('det_db_box_thresh', 0.3),
-                kwargs.get('lang'),
+                kwargs.get('lang') or 'ch',
                 kwargs.get('det_db_unclip_ratio', 1.8),
                 kwargs.get('enable_merge_det_boxes', True),
                 kwargs.get('is_seal', True),

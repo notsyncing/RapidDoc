@@ -129,7 +129,7 @@ def image_backed_text_signal(page, bounds_reader, min_chars=50, min_coverage=0.8
             return result
 
         width, height = page.get_size()
-        difference = _difference_without_text(page, min(1.5, 1024 / max(width, height)))
+        difference = _difference_without_text(page, min(1.5, 512 / max(width, height)))
         try:
             result['probed'] = True
             sx, sy = difference.width / width, difference.height / height

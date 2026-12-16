@@ -70,7 +70,14 @@ def parse_bucket_key(s3_full_path: str):
 
 
 def get_device():
-    return device_from_env() or DEFAULT_DEVICE
+    device_mode = device_from_env()
+    if device_mode is not None:
+        return device_mode
+    engine = (os.getenv("RAPID_DOC_ENGINE") or "").strip().lower().replace("-", "_")
+    if engine in ("sycl_infer", "sycl_infer_onnx"):
+        sycl_device = (os.getenv("SYCL_INFER_ONNX_DEVICE") or "GPU").strip().lower()
+        return "cpu" if sycl_device.startswith("cpu") else "gpu"
+    return DEFAULT_DEVICE
 
 
 def get_formula_enable(formula_enable):

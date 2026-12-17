@@ -165,7 +165,9 @@ def test_long_table_chain_serializes_only_surviving_rows():
         pages.append(dict(para_blocks=[table]))
 
     merge_table(pages)
-    bodies = [p['para_blocks'][0]['blocks'][0] for p in pages]
+    # A merged-away continuation is either emptied or removed from
+    # para_blocks (the local fork drops it), so only surviving blocks have rows.
+    bodies = [p['para_blocks'][0]['blocks'][0] for p in pages if p['para_blocks']]
     assert all(not body['lines'] for body in bodies[1:])
     merged = BeautifulSoup(bodies[0]['lines'][0]['spans'][0]['html'], 'html.parser')
     assert [th.text for th in merged.find_all('th')] == ['ID', 'Name', 'Count']

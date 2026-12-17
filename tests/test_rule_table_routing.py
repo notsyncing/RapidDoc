@@ -47,6 +47,9 @@ def test_unet_tatr_uses_combined_routing_and_branch_specific_ocr():
         model = RapidTableModel(None, {
             "model_type": "unet_tatr",
             "table_transformer.model_dir_or_path": "custom-tatr.onnx",
+            # The local fork compares both branches by default; this test
+            # pins the branch-specific routing, so disable the comparison.
+            "use_compare_table": False,
         })
 
     configs = [call.args[0] for call in make.call_args_list]

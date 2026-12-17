@@ -2032,7 +2032,7 @@ def _run_batched_table_inference(table_config, batch_data: List[tuple]):
         return
 
     model_type = table_config.get("model_type", "LYNXTSR")
-    is_combined = str(model_type) in ["UNET_SLANET_PLUS", "UNET_SLANET1M", "UNET_UNITABLE"]
+    is_combined = str(model_type) in ["UNET_SLANET_PLUS", "UNET_UNITABLE"]
 
     def _batch_htmls(entries, attr_name):
         if not entries:

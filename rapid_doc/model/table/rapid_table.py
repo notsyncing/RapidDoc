@@ -145,7 +145,7 @@ class RapidTableModel(object):
                 self.engine_type = EngineType.TORCH
             single_engine_type = self.engine_type
             single_engine_cfg = engine_cfg
-            if self.model_type in (ModelType.SLANETPLUS, ModelType.SLANET1M):
+            if self.model_type == ModelType.SLANETPLUS:
                 single_engine_type = wireless_engine_type
                 single_engine_cfg = wireless_engine_cfg
             if self.model_type == ModelType.UNET:

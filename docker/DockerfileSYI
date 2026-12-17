@@ -35,7 +35,11 @@ FROM ubuntu:24.04 AS builder
 
 ARG DEBIAN_FRONTEND=noninteractive
 
-RUN sed -i 's|http://archive.ubuntu.com/ubuntu/|https://mirrors.tuna.tsinghua.edu.cn/ubuntu/|g; s|http://security.ubuntu.com/ubuntu/|https://mirrors.tuna.tsinghua.edu.cn/ubuntu/|g' /etc/apt/sources.list && \
+RUN for f in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do \
+        if [ -f "$f" ]; then \
+            sed -i 's|http://archive.ubuntu.com/ubuntu/|http://mirrors.aliyun.com/ubuntu/|g; s|http://security.ubuntu.com/ubuntu/|http://mirrors.aliyun.com/ubuntu/|g' "$f"; \
+        fi; \
+    done && \
     apt-get update && \
     apt-get install -y --no-install-recommends python3 python3-pip && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
@@ -51,7 +55,11 @@ FROM ubuntu:24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
 
-RUN sed -i 's|http://archive.ubuntu.com/ubuntu/|https://mirrors.tuna.tsinghua.edu.cn/ubuntu/|g; s|http://security.ubuntu.com/ubuntu/|https://mirrors.tuna.tsinghua.edu.cn/ubuntu/|g' /etc/apt/sources.list && \
+RUN for f in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do \
+        if [ -f "$f" ]; then \
+            sed -i 's|http://archive.ubuntu.com/ubuntu/|http://mirrors.aliyun.com/ubuntu/|g; s|http://security.ubuntu.com/ubuntu/|http://mirrors.aliyun.com/ubuntu/|g' "$f"; \
+        fi; \
+    done && \
     apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && \
     apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends \
         python3 python3-pip curl wget gnupg ca-certificates software-properties-common \
@@ -134,8 +142,9 @@ RUN set -e; wheel="$(ls /app/wheels/rapid_doc-*.whl)"; \
 
 # Copy scripts and download the pipeline models at build time, exactly as the
 # OpenVINO image does.  The local download_file.py keeps only the models the
-# pipeline actually uses (PP-DocLayoutV3, PP-FormulaNet+, the table models and
-# their dictionaries); RapidOCR ships its own det/rec models in its wheel.
+# pipeline actually uses (PP-DocLayoutV4, PP-FormulaNet+, the table models
+# including LynxTSR and their dictionaries); RapidOCR ships its own det/rec
+# models in its wheel.
 COPY docker/.env.example /app/
 COPY docker/start_with_env.sh /app/
 RUN sed -i 's/\r$//' /app/start_with_env.sh && chmod +x /app/start_with_env.sh
@@ -153,24 +162,28 @@ ENV RAPID_DOC_ENGINE=sycl-infer \
     SYCL_INFER_ONNX_DEVICE=GPU.0 \
     SYCL_INFER_ONNX_LIB=/usr/local/lib/libsycl_infer_onnx.so.1
 
-# A770 single-card defaults, measured on the 957-page error_pdfs corpus:
-# six document workers overlap host render/post with the shared in-order GPU
-# queue; the layout/OCR/table batch sizes stay inside the 16 GB card.
-# Explicit env wins, so a smaller-memory deployment can still set batches to 1.
+# A770 single-card defaults, measured on 94-159 page error_pdfs documents:
+# layout batch 16 is the throughput/safety sweet spot: 36 fits at 14.7 GB
+# peak, 37+ fails with OUT_OF_RESOURCES, and larger batches did not beat 16.
+# Page batch 32 aligns with two layout batches and was faster than 16 or 24
+# (24 splits into 16+8 layout batches and regresses).  OCR/table batches
+# match rapid_doc/main.py defaults and peaked at ~5.7 GB on the 16 GB card.
+# Six document workers overlap host render/post with the shared in-order GPU
+# queue.  Explicit env wins, so a smaller-memory deployment can still set
+# batches to 1.
 #
 # The HTTP layer waits one short window for concurrent uploads and merges the
-# same-configuration requests into one RapidDoc batch.  The defaults fit the
-# whole 12-document corpus (957 pages) in one batch while bounding a single
-# upload; a larger request is split at these limits.
+# same-configuration requests into one RapidDoc batch.  A 16-file/1200-page
+# request stays in one batch; a larger request is split at these limits.
 ENV RAPID_DOC_LAYOUT_BATCH_SIZE=16 \
-    RAPID_DOC_OCR_DET_BATCH_SIZE=16 \
-    RAPID_DOC_OCR_REC_BATCH_SIZE=64 \
-    RAPID_DOC_OCR_CLS_BATCH_SIZE=16 \
-    RAPID_DOC_TABLE_STRUCTURE_BATCH_SIZE=16 \
-    RAPID_DOC_TABLE_REC_BATCH_SIZE=16 \
+    RAPID_DOC_OCR_DET_BATCH_SIZE=32 \
+    RAPID_DOC_OCR_REC_BATCH_SIZE=128 \
+    RAPID_DOC_OCR_CLS_BATCH_SIZE=32 \
+    RAPID_DOC_TABLE_STRUCTURE_BATCH_SIZE=64 \
+    RAPID_DOC_TABLE_REC_BATCH_SIZE=32 \
     RAPID_DOC_TABLE_CLS_BATCH_SIZE=32 \
     RAPID_DOC_FORMULA_BATCH_SIZE=32 \
-    RAPID_DOC_PAGE_BATCH_SIZE=16 \
+    RAPID_DOC_PAGE_BATCH_SIZE=32 \
     RAPID_DOC_OCR_MAX_WH_RATIO=8 \
     RAPID_DOC_DOC_WORKERS=6 \
     RAPID_DOC_API_CONCURRENCY=1 \

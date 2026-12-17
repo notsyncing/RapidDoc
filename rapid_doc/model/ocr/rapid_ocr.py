@@ -241,16 +241,17 @@ class RapidOcrModel(object):
                 patched_engines = []
         try:
             self.ocr_engine = RapidOCR(params=default_params)
-        finally:
-            for mod, fn in patched_engines:
-                mod.get_engine = fn
-        # RapidOCR 3.10+ loads adapters lazily. This wrapper calls Det/Rec
-        # directly, so load both before replacing sessions or reading metadata.
-        if not sycl_engine:
+            # RapidOCR 3.10+ loads adapters lazily.  In the sycl path the
+            # NullSession patch must still be active while we create them, so
+            # the adapters retain their preprocessing/metadata without
+            # constructing ONNX Runtime sessions.
             for task in ("det", "rec"):
                 load_model = getattr(self.ocr_engine, f"_load_{task}_model", None)
                 if callable(load_model) and getattr(self.ocr_engine, f"text_{task}", None) is None:
                     load_model()
+        finally:
+            for mod, fn in patched_engines:
+                mod.get_engine = fn
         if device.split(":")[0] in ("auto", "cuda", "dml", "directml", "webgpu"):
             from rapid_doc.model.ocr.gpu_session import install_gpu_sessions
 

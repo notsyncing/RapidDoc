@@ -163,12 +163,12 @@ class RapidDoc:
                 # int64 Transpose (the source of the detector's `orders`
                 # column) used column-major output indexing, which is an
                 # identity only at batch=1.  Fixed in sycl-infer and covered
-                # by tests/test_sycl_layout_batch.py.  16 is the measured
-                # full-pipeline safe maximum: one 16-page group uses 6.2 GB
-                # RSS and runs the 138-page report in 319 s.  24 is unstable
-                # with all twelve models resident - one 138-page run
-                # succeeded, another failed after the layout with
-                # UR_RESULT_ERROR_OUT_OF_RESOURCES - so 16 is the default.
+                # by tests/test_sycl_layout_batch.py.  Layout 16 is the safe
+                # default: 36 fits at ~14.7 GB peak on a 16 GB A770, 37
+                # fails with UR_RESULT_ERROR_OUT_OF_RESOURCES, and larger
+                # batches did not beat 16.  Page batch 32 aligns with two
+                # 16-page layout groups; page 24 splits into 16+8 and
+                # regresses.
                 "RAPID_DOC_LAYOUT_BATCH_SIZE": "16",
                 "RAPID_DOC_OCR_DET_BATCH_SIZE": "32",
                 "RAPID_DOC_OCR_REC_BATCH_SIZE": "128",

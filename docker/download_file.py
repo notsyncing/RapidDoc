@@ -33,6 +33,7 @@ CPU_MODEL = [
     "q_cls.onnx",
     "unet.onnx",
     "slanet-plus.onnx",
+    "lynxtsr",
 ]
 
 GPU_MODEL = [
@@ -52,6 +53,7 @@ GPU_MODEL = [
     "q_cls.onnx",
     "unet.onnx",
     "slanet-plus.onnx",
+    "lynxtsr",
 ]
 
 NPU_MODEL = [
@@ -71,6 +73,7 @@ NPU_MODEL = [
     "q_cls.onnx",
     "unet.onnx",
     "slanet-plus.onnx",
+    "lynxtsr",
 ]
 
 

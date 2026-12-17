@@ -126,7 +126,7 @@ Python 说明本进程常驻的模型加上本次调用的工作集已经放不�
 | `RAPID_DOC_RESTART_ON_DEVICE_LOST` | `1` | `0` 关闭自动重启（改为抛出 `SyclDeviceLostError` / `SyclOutOfMemoryError`） |
 | `RAPID_DOC_DEVICE_LOST_EXIT_CODE` | `75` | 触发 supervisor 重启的退出码 |
 
-`RAPID_DOC_DOC_WORKERS=6` 和 layout 16 / det 32 / rec 128 / table 64 / page 24 保持不变。
+`RAPID_DOC_DOC_WORKERS=6` 和 layout 16 / det 32 / rec 128 / table 64 / page 32 为当前 A770 默认值（page 32 与两个 layout 16 批次对齐，实测快于 16/24；layout 16 更省内存且不慢于更大批次）。
 **公式模型也走 sycl-infer**；`RAPID_DOC_FORMULA_ENGINE` 未设置时，layout / OCR /
 table / formula 四个模型族都在同一张卡上执行。`SYCL_INFER_TRIM_MB=64` 控制每个
 executor 在模型调用之间的空闲池上限；formula 的 Loop 在单次调用内部每达到

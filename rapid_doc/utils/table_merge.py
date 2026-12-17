@@ -1342,6 +1342,7 @@ def merge_vertical_continuation_tables(page_info_list):
 def merge_table(page_info_list):
     """合并跨页表格."""
     state_cache: dict[int, TableMergeState] = {}
+    merged_away_blocks: set[int] = set()
 
     for page_idx in range(len(page_info_list) - 1, -1, -1):
         if page_idx == 0:
@@ -1389,13 +1390,14 @@ def merge_table(page_info_list):
 
         # Reverse traversal never revisits this page. Its rows now belong to
         # previous_state, so retaining all suffixes would cost quadratic space.
+        merged_away_blocks.add(id(current_table_block))
         state_cache.pop(id(current_table_block))
         for block in current_table_block["blocks"]:
             block["lines"] = []
             block[SplitFlag.LINES_DELETED] = True
 
     for state in state_cache.values():
-        if state.dirty:
+        if state.dirty and id(state.owner_block) not in merged_away_blocks:
             _serialize_table_state_html(state)
 
     if merged_away_blocks:

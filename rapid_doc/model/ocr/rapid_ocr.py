@@ -573,9 +573,8 @@ class RapidOcrModel(object):
         indices = np.argsort(np.array(width_list))
 
         rec_res = [("", 0.0)] * img_num
-
-        batch_num = self.text_recognizer.rec_batch_num
-        with tqdm(total=img_num, desc=tqdm_desc, disable=not tqdm_enable) as pbar:
+        ratio_cap = OCR_REC_MAX_WH_RATIO
+        with tqdm(total=real_img_num, desc=tqdm_desc, disable=not tqdm_enable) as pbar:
             elapse = 0
             from .recognition_batch import batch_ranges
             _, rec_height, rec_width = self.text_recognizer.rec_image_shape[:3]
@@ -632,9 +631,7 @@ class RapidOcrModel(object):
                     rec_res[indices[beg_img_no + rno]] = (one_res, None)
                 elapse += time.perf_counter() - start_time
 
-                # 更新进度条，每次增加batch_size，但要注意最后一个batch可能不足batch_size
-                current_batch_size = end_img_no - beg_img_no
-                pbar.update(current_batch_size)
+                pbar.update(min(batch_num, max(0, real_img_num - beg_img_no)))
 
             # Drop padded dummy results; real crops are always the first
             # `real_img_num` entries because padding was appended.

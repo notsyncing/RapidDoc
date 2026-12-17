@@ -2308,7 +2308,15 @@ def _process_single_table(
     if result is None:
         return  # rule-based success
     table_res_dict, table_model, predict_kwargs = result
-    html_code = table_model.predict(**predict_kwargs)
+    kwargs = dict(predict_kwargs)
+    html_code = table_model.predict(
+        kwargs.pop('image'),
+        kwargs.pop('ocr_result'),
+        kwargs.pop('fill_image_res'),
+        kwargs.pop('mfd_res'),
+        kwargs.pop('skip_text_in_image'),
+        **kwargs,
+    )
     if not _write_table_result(table_res_dict, html_code):
         _fallback_table_to_text(table_res_dict, predict_kwargs)
 

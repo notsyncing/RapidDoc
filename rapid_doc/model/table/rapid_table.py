@@ -77,6 +77,7 @@ class RapidTableModel(object):
         self._fallback_config = dict(table_config)
         self._fallback_model = None
         self.ocr_engine = ocr_engine
+        self.enable_blank_cell_rec = table_config.get('enable_blank_cell_rec', False) if table_config else False
 
         # 获取用户传入的 engine_type
         self.engine_type = table_config.get('engine_type') if table_config else None

@@ -1185,6 +1185,160 @@ def drop_empty_table_blocks(pdf_info):
             page_info[key] = kept
 
 
+_VERTICAL_CONTINUATION_END_PUNCT = ("。", "！", "？", "；", ";")
+
+
+def _visual_cell_entries(state: TableMergeState, row_idx: int):
+    row = state.rows[row_idx]
+    cells = row.find_all(["td", "th"])
+    starts = build_visual_col_mapping(state.rows, row_idx)
+    return [
+        (start, int(cell.get("colspan", 1)), cell)
+        for cell, start in zip(cells, starts)
+    ]
+
+
+def _first_col_has_text(state: TableMergeState, row_idx: int) -> bool:
+    for start, span, cell in _visual_cell_entries(state, row_idx):
+        if start <= 0 < start + span:
+            return _cell_has_semantic_content(cell)
+    return False
+
+
+def _vertical_continuation_plan(previous_state: TableMergeState, current_state: TableMergeState):
+    """Describe a vertical-text row that continues across a page break.
+
+    A long cell in these annual-report tables is printed as a tall column.  The
+    table model emits one sparse grid per continuation page; its non-empty
+    cells are in a handful of columns and the first-column key is on an earlier
+    page.  Appending those rows verbatim produces hundreds of empty cells, so
+    absorb the leading sparse rows into the preceding row's matching cells.
+
+    This is intentionally conservative: the current page must start with empty
+    first-column cells, the preceding row must already hold text at the mapped
+    columns, and all content must sit in at most three non-leading columns.
+    """
+    if not previous_state.rows or not current_state.rows:
+        return None
+    if current_state.total_cols > previous_state.total_cols:
+        return None
+
+    leading_count = 0
+    for row_idx in range(len(current_state.rows)):
+        if _first_col_has_text(current_state, row_idx):
+            break
+        leading_count += 1
+    if leading_count <= 0:
+        return None
+    if leading_count < len(current_state.rows) and not _first_col_has_text(current_state, leading_count):
+        return None
+
+    previous_last_idx = len(previous_state.rows) - 1
+    if not _first_col_has_text(previous_state, previous_last_idx):
+        return None
+
+    previous_by_col = {}
+    for start, span, cell in _visual_cell_entries(previous_state, previous_last_idx):
+        for col in range(start, start + span):
+            previous_by_col[col] = cell
+
+    nonempty_cols = set()
+    first_row_nonempty = 0
+    pieces: dict[int, list[str]] = {}
+    targets: dict[int, Any] = {}
+    shift = previous_state.total_cols - current_state.total_cols
+
+    for row_idx in range(leading_count):
+        for start, _span, cell in _visual_cell_entries(current_state, row_idx):
+            text = cell.get_text("", strip=True)
+            if not text:
+                continue
+            if row_idx == 0:
+                first_row_nonempty += 1
+            nonempty_cols.add(start)
+            target_col = start + shift if shift > 0 and start >= current_state.total_cols - 2 else start
+            target = previous_by_col.get(target_col)
+            if target is None or not _cell_has_semantic_content(target):
+                return None
+            prefix = target.get_text("", strip=True)
+            if len(prefix) < 4 or prefix.endswith(_VERTICAL_CONTINUATION_END_PUNCT):
+                return None
+            targets[target_col] = target
+            pieces.setdefault(target_col, []).append(text)
+
+    if not nonempty_cols or len(nonempty_cols) > 3:
+        return None
+    if min(nonempty_cols) < 4:
+        return None
+    if first_row_nonempty > 3:
+        return None
+
+    return leading_count, pieces, targets
+
+
+def _apply_vertical_continuation(
+    previous_state: TableMergeState,
+    current_state: TableMergeState,
+    plan,
+) -> None:
+    leading_count, pieces, targets = plan
+    for target_col, parts in pieces.items():
+        target = targets[target_col]
+        for part in parts:
+            target.append(NavigableString(part))
+
+    if leading_count < len(current_state.rows):
+        for row in current_state.rows[leading_count:]:
+            row.extract()
+            previous_state.tbody.append(row)
+            previous_state.rows.append(row)
+
+    _refresh_table_state_metrics(previous_state)
+
+
+def merge_vertical_continuation_tables(page_info_list):
+    """Absorb sparse vertical-text continuation pages into the owning row.
+
+    This runs after the normal cross-page merge.  Normal merge rejects these
+    pages because their grid has 15 columns instead of 17 and their blank
+    ratio is high; that guard is right for a broken model result, but wrong for
+    a tall cell that spans three or four physical pages.
+    """
+    if os.getenv("RAPID_DOC_TABLE_VERTICAL_CONTINUATION", "1") == "0":
+        return
+
+    previous_state = None
+    for page_info in page_info_list:
+        blocks = page_info.get("para_blocks") or []
+        tables = [block for block in blocks if block.get("type") == BlockType.TABLE]
+        # These continuation pages contain exactly one table and no other
+        # paragraph.  Keep the standard merge free to handle mixed pages.
+        if len(tables) != 1 or not blocks or blocks[0] is not tables[0]:
+            previous_state = None
+            continue
+
+        table_block = tables[0]
+        current_state = _build_table_state(table_block)
+        if current_state is None:
+            previous_state = None
+            continue
+        if previous_state is None:
+            previous_state = current_state
+            continue
+
+        plan = _vertical_continuation_plan(previous_state, current_state)
+        if plan is None:
+            previous_state = current_state
+            continue
+
+        _apply_vertical_continuation(previous_state, current_state, plan)
+        page_info["para_blocks"] = [block for block in blocks if block is not table_block]
+        for sub_block in table_block.get("blocks", []):
+            sub_block["lines"] = []
+            sub_block[SplitFlag.LINES_DELETED] = True
+        previous_state.body_span["html"] = str(previous_state.soup)
+
+
 def merge_table(page_info_list):
     """合并跨页表格."""
     state_cache: dict[int, TableMergeState] = {}

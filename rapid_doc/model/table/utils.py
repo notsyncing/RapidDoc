@@ -39,7 +39,19 @@ def normalize_table_ocr_text(text):
 
 def normalize_table_cell_text(text):
     """Remove OCR-inserted spaces inside Chinese table cell text."""
-    if not text or not CJK_RE.search(text):
+    if not text:
+        return text
+
+    # Vertical/narrow cells are sometimes recognised one character at a time:
+    # "公告编号：2 0 1 9-8 5、1 1 4" instead of "公告编号：2019-85、114".
+    # Collapse only runs of single digits separated by spaces so normal groups
+    # such as "2019 24" (a space between multi-digit values) are untouched.
+    text = re.sub(
+        r"(?<!\d)(\d(?: +\d)+)(?!\d)",
+        lambda match: match.group(1).replace(" ", ""),
+        text,
+    )
+    if not CJK_RE.search(text):
         return text
 
     text = re.sub(rf"(?<=[\u3400-\u9fff])\s+(?=[\u3400-\u9fff])", "", text)

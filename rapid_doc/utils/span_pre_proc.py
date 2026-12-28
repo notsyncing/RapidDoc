@@ -330,6 +330,51 @@ def txt_in_ori_image(page_dict, ori_image_bbox):
     return False
 
 
+def _layout_images_capture_native_text(page_dict, layout_image_list, scale):
+    """Whether a layout image box also covers real native PDF text.
+
+    Layout detection can merge a product photo and the caption printed below it
+    into one image box.  Cropping that box and setting skip_text_in_image then
+    discards the caption from the table structure.  In that case the embedded
+    PDF image bboxes are tighter and let the caption survive as table text.
+    """
+    if not layout_image_list:
+        return False
+    if page_dict.get('rotate_label') in ['90', '180', '270']:
+        return False
+    text_boxes = []
+    for block in page_dict.get('blocks', []):
+        for line in block.get('lines', []):
+            for span in line.get('spans', []):
+                if not (span.get('text') or '').strip():
+                    continue
+                bbox = getattr(span.get('bbox'), 'bbox', span.get('bbox'))
+                if not bbox or len(bbox) < 4:
+                    continue
+                try:
+                    box = [float(value) for value in bbox[:4]]
+                except (TypeError, ValueError):
+                    continue
+                if box[2] > box[0] and box[3] > box[1]:
+                    text_boxes.append(box)
+    if not text_boxes:
+        return False
+    scale = float(scale) or 1.0
+    for image in layout_image_list:
+        poly = image.get('poly') or []
+        if len(poly) < 8:
+            continue
+        left = float(poly[0]) / scale
+        top = float(poly[1]) / scale
+        right = float(poly[4]) / scale
+        bottom = float(poly[5]) / scale
+        for x0, y0, x1, y1 in text_boxes:
+            cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+            if left <= cx <= right and top <= cy <= bottom:
+                return True
+    return False
+
+
 """提取表格里的图片"""
 def extract_table_fill_image(page_dict, table_res_dict, scale, table_extract_original_image):
     input_res = table_res_dict['table_res']
@@ -342,6 +387,13 @@ def extract_table_fill_image(page_dict, table_res_dict, scale, table_extract_ori
     input_res_bbox = [poly[0]/scale, poly[1]/scale, poly[4]/scale, poly[5]/scale]
     image_res = []
 
+    # When the layout box swallowed a caption as part of its image region,
+    # keep using the page-rendered layout crop (not the embedded PIL image),
+    # but trim its bbox/placeholder to the original image area.  The caption
+    # then stays outside the image box and survives skip_text_in_image.
+    trim_layout_images = _layout_images_capture_native_text(
+        page_dict, layout_image_list, scale
+    )
     if table_extract_original_image and ori_image_list:
         for image in ori_image_list:
             # 找到在表格里的图片
@@ -361,10 +413,47 @@ def extract_table_fill_image(page_dict, table_res_dict, scale, table_extract_ori
     if not image_res and layout_image_list:
         # pypdfium2获取不到图片，使用版面识别的表格里的图片
         # 把坐标转为相对于表格的坐标
+        used_ori_uuids = set()
         for image in layout_image_list:
             # 把坐标转为相对于表格的坐标
             bbox = image['poly']
             bbox = [bbox[0], bbox[1], bbox[4], bbox[5]]
+            if trim_layout_images and ori_image_list and image.get('pil_image') is not None:
+                layout_page_bbox = [bbox[0] / scale, bbox[1] / scale, bbox[2] / scale, bbox[3] / scale]
+                candidates = []
+                for ori_image in ori_image_list:
+                    if ori_image.get('uuid') in used_ori_uuids:
+                        continue
+                    ori_bbox = ori_image.get('bbox')
+                    if not ori_bbox or len(ori_bbox) < 4:
+                        continue
+                    if not is_in(ori_bbox, input_res_bbox) or not is_in(ori_bbox, layout_page_bbox):
+                        continue
+                    if calculate_iou(ori_bbox, input_res_bbox) >= 0.9:
+                        continue
+                    area = max(0.0, ori_bbox[2] - ori_bbox[0]) * max(0.0, ori_bbox[3] - ori_bbox[1])
+                    candidates.append((area, ori_image))
+                if candidates:
+                    ori_image = max(candidates, key=lambda item: item[0])[1]
+                    used_ori_uuids.add(ori_image.get('uuid'))
+                    tight = [ori_image['bbox'][0] * scale, ori_image['bbox'][1] * scale,
+                             ori_image['bbox'][2] * scale, ori_image['bbox'][3] * scale]
+                    pil_image = image['pil_image']
+                    lw = bbox[2] - bbox[0]
+                    lh = bbox[3] - bbox[1]
+                    if lw > 0 and lh > 0:
+                        sx = pil_image.width / lw
+                        sy = pil_image.height / lh
+                        crop_box = (
+                            max(0, int(round((tight[0] - bbox[0]) * sx))),
+                            max(0, int(round((tight[1] - bbox[1]) * sy))),
+                            min(pil_image.width, int(round((tight[2] - bbox[0]) * sx))),
+                            min(pil_image.height, int(round((tight[3] - bbox[1]) * sy))),
+                        )
+                        if crop_box[2] > crop_box[0] and crop_box[3] > crop_box[1]:
+                            image = dict(image)
+                            image['pil_image'] = pil_image.crop(crop_box)
+                            bbox = tight
             image['ori_bbox'] = bbox
             p1 = [bbox[0] + paste_x - xmin, bbox[1] + paste_y - ymin]
             p2 = [bbox[2] + paste_x - xmin, bbox[1] + paste_y - ymin]

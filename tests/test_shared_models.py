@@ -75,7 +75,7 @@ def test_removed_engines_are_rejected():
     )
 
     for engine in (EngineType, FormulaEngine):
-        assert {item.value for item in engine} == {"onnxruntime", "openvino"}
+        assert {item.value for item in engine} == {"onnxruntime", "openvino", "sycl_infer"}
     for name in ("unitable", "unet_unitable", "q_cls", "paddle_q_cls", "ppstructure_en", "ppstructure_zh"):
         with pytest.raises(ValueError):
             ModelType(name)

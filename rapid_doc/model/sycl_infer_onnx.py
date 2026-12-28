@@ -316,9 +316,15 @@ class SyclInferSession:
 
     def _create(self) -> None:
         lib = load()
+        prepared_path = self.path
+        try:
+            from rapid_doc.model.sycl_model_preprocess import prepare_onnx_for_sycl
+            prepared_path = prepare_onnx_for_sycl(self.path)
+        except Exception:
+            prepared_path = self.path
         h = ctypes.c_void_p()
         st = lib.syi_onnx_create(
-            self.path.encode(), self.model.encode(), self.device.encode(),
+            prepared_path.encode(), self.model.encode(), self.device.encode(),
             self._drop_outputs.encode() if self._drop_outputs else None,
             self._dnnl, ctypes.byref(h))
         if st != 0:
@@ -442,20 +448,28 @@ class SyclInferSession:
     def __call__(self, input_content, scale_factor=None, *args, **kwargs):
         if isinstance(input_content, dict):
             return self.run(input_content)
-        # The layout detector has three ports (image, scale_factor, im_shape);
-        # the other model families take one array.  This is the same assembly
-        # the local and HTTP layout sessions use.
+        names = self.get_input_names()
+        # The newer PP-DocLayout detectors (v4) have three ports (image,
+        # scale_factor, im_shape); the older/smaller detectors take a single
+        # image port.  Feed only the inputs the graph actually declares; the
+        # layout handler passes scale_factor for every layout model.
         if scale_factor is not None:
             h, w = input_content.shape[-2:]
-            # The model's im_shape port is a single [h, w] row (OpenVINO's
-            # session passes the same shape); broadcasting it over the batch
-            # is what the graph expects.  Passing N rows changes the detector
-            # output layout/order for N > 1.
-            return self.run({
-                "image": input_content,
-                "scale_factor": scale_factor,
-                "im_shape": np.array([[h, w]], dtype=np.float32),
-            })
+            feeds = {}
+            image_name = "image" if "image" in names else next(
+                (n for n in names if n not in ("scale_factor", "im_shape")),
+                names[0] if names else "x",
+            )
+            feeds[image_name] = input_content
+            if "scale_factor" in names:
+                feeds["scale_factor"] = scale_factor
+            if "im_shape" in names:
+                # The model's im_shape port is a single [h, w] row
+                # (OpenVINO's session passes the same shape); broadcasting it
+                # over the batch is what the graph expects.  Passing N rows
+                # changes the detector output layout/order for N > 1.
+                feeds["im_shape"] = np.array([[h, w]], dtype=np.float32)
+            return self.run(feeds)
         return self.run_one(input_content)
 
     def get_input_names(self) -> List[str]:

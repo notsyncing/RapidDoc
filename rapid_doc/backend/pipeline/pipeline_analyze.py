@@ -169,7 +169,8 @@ def custom_model_init(
 
 @synchronized(pdf_preparation)
 def _prepare_pages(pdf_bytes_list_all, lang_list, parse_method, layout_config, table_config,
-                   start_page_id, end_page_id, pdf_pages_batch, formula_config=None, formula_enable=True):
+                   start_page_id, end_page_id, pdf_pages_batch, formula_config=None, formula_enable=True,
+                   image_config=None):
     """Materialize one window before allowing another document to enter PDFium."""
     file_end_list = []
     if pdf_pages_batch:
@@ -347,6 +348,7 @@ def doc_analyze(
         pdf_bytes_list_all, lang_list, parse_method, layout_config, table_config,
         start_page_id, end_page_id, pdf_pages_batch,
         formula_config=formula_config, formula_enable=formula_enable,
+        image_config=image_config,
     )
     page_batch_size = get_env_batch_size('RAPID_DOC_PAGE_BATCH_SIZE')
     batch_size = (page_batch_size if page_batch_size is not None

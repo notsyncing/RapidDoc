@@ -64,6 +64,7 @@ def _model():
     from rapid_doc.model.layout.rapid_layout_self import EngineType
     try:
         m = RapidLayoutModel({"engine_type": EngineType.SYCL_INFER,
+                              "model_type": "pp_doclayoutv3",
                               "engine_cfg": {"device": os.getenv("SYCL_INFER_ONNX_DEVICE", "GPU.0")}})
     except Exception as e:  # no library / model / device
         _skip(f"sycl-infer layout session unavailable: {e}")

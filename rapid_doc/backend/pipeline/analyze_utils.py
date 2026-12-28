@@ -26,6 +26,7 @@ from ...model.table.utils import normalize_table_html_cell_text
 from ...utils.bbox_utils import normalize_to_int_bbox
 from ...utils.boxbase import rotate_table_image
 from ...utils.config_reader import get_env_batch_size
+from ...utils.openvino_shapes import padded_batches
 from ...utils.enum_class import CategoryId
 from ...utils.model_utils import crop_img
 from ...utils.ocr_utils import (
@@ -1886,14 +1887,13 @@ def _prepare_table_data(
     ocr_model = _get_table_ocr_model(atom_model_manager, _lang, ocr_config)
 
     # 获取表格文本框
-    bgr_image = None
+    bgr_image = cv2.cvtColor(table_res_dict["table_img"], cv2.COLOR_RGB2BGR)
     probe = table_res_dict.pop('_formula_direction_probe', None)
     # A failed PDF formula or an expanded retry can change the text visible to detection.
     probe_boxes = table_res_dict.pop('_formula_probe_boxes', None)
     if probe_boxes is not None and probe_boxes != [hint['bbox'] for hint in adjusted_mfdetrec_res or ()]:
         probe = None
     if probe is None:
-        bgr_image = cv2.cvtColor(table_res_dict["table_img"], cv2.COLOR_RGB2BGR)
         probe = _probe_table_direction(
             table_res_dict, page_dict, scale, atom_model_manager,
             ocr_model, table_config, adjusted_mfdetrec_res,
@@ -2020,6 +2020,11 @@ def _prepare_table_data(
     if skip_table_rec and needs_rec:
         predict_kwargs['_deferred_rec'] = (ocr_model, bgr_image, det_res, table_use_word_box, ocr_config)
 
+    table_res_dict['_table_scale'] = scale
+    table_res_dict['_table_img_boxes'] = [
+        [int(coord / scale) for coord in t['ori_bbox']]
+        for t in fill_image_res if 'bbox' in t
+    ]
     return (table_res_dict, table_model, predict_kwargs)
 
 
@@ -2059,42 +2064,56 @@ def _run_batched_table_inference(table_config, batch_data: List[tuple]):
         model = getattr(entries[0][1], attr_name, None)
         if model is None:
             return [e[1].predict(**e[2]) for e in entries]
+        from ...model.table.rapid_table_self.utils import normalize_ocr_result
+
         # RapidTable receives raw ndarrays without color conversion, while
         # the single-table path (RapidTableModel.predict) converts RGB to
         # BGR. The pipeline stores table crops as RGB, so batch inference
         # must apply the same conversion or SLANET decodes a wrong grid
         # (e.g. blank leading cells on long financial tables).
-        def _batchable(e):
-            # RapidTable's OCR matcher expects [boxes, texts, scores].  A table
-            # whose OCR found nothing has a shorter list, and format_ocr_results
-            # then raises - which used to abort the *whole* batch below, and the
-            # catch-all fell back to one `predict` per table.  The SLANet
-            # decoder's loop costs ~0.5 s at batch 1 against ~0.15 s per table
-            # batched, so one empty table made this stage 5x slower.
-            ocr = e[2].get('ocr_result')
-            return isinstance(ocr, (list, tuple)) and len(ocr) >= 3
+        imgs = []
+        ocrs = []
+        for entry in entries:
+            ocr = normalize_ocr_result(entry[2].get('ocr_result'))
+            entry[2]['ocr_result'] = ocr
+            ocrs.append(ocr)
+            img = np.asarray(entry[2]['image'])
+            if img.ndim == 3 and img.shape[2] == 3:
+                img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+            imgs.append(img)
 
-        good = [e for e in entries if _batchable(e)]
-        result = {}
-        for e in entries:
-            if not _batchable(e):
-                result[id(e)] = e[1].predict(**e[2])
-        if good:
-            imgs = []
-            for e in good:
-                img = np.asarray(e[2]['image'])
-                if img.ndim == 3 and img.shape[2] == 3:
-                    img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
-                imgs.append(img)
-            ocrs = [e[2]['ocr_result'] for e in good]
-            bs = min(len(imgs), get_env_batch_size('RAPID_DOC_TABLE_STRUCTURE_BATCH_SIZE', 16))
+        model_kind = str(getattr(getattr(model, 'cfg', None), 'model_type', '')).lower()
+        if 'unet' in model_kind:
+            # UNET runs one table at a time internally; padding would repeat
+            # the model on dummy images.
+            htmls = []
+            for img, ocr in zip(imgs, ocrs):
+                htmls.extend(model([img], [ocr], batch_size=1).pred_htmls)
+            return htmls
+
+        max_batch = max(
+            1, get_env_batch_size('RAPID_DOC_TABLE_STRUCTURE_BATCH_SIZE', 16) or 16
+        )
+        if 'slanet' in model_kind:
+            # Keep the ARC/GPU structure model on a static batch shape so it
+            # does not recompile for each small table group.
+            batches = padded_batches(
+                list(zip(imgs, ocrs)), max_batch, buckets=(max_batch,)
+            )
+        else:
+            batches = padded_batches(list(zip(imgs, ocrs)), max_batch)
+        htmls = []
+        for chunk, bucket, real_count in batches:
+            chunk_imgs = [item[0] for item in chunk]
+            chunk_ocrs = [item[1] for item in chunk]
             try:
-                htmls = model(imgs, ocrs, batch_size=bs).pred_htmls
+                pred = model(
+                    chunk_imgs, chunk_ocrs, batch_size=bucket
+                ).pred_htmls[:real_count]
             except Exception:
-                htmls = [e[1].predict(**e[2]) for e in good]
-            for e, h in zip(good, htmls):
-                result[id(e)] = h
-        return [result[id(e)] for e in entries]
+                return [e[1].predict(**e[2]) for e in entries]
+            htmls.extend(pred)
+        return htmls
 
     # SLANET and UNET are both batch-safe. Run both models for normal tables
     # and pick the denser result; this avoids trusting a wrong wired/wireless
@@ -2263,37 +2282,58 @@ def _run_batched_table_inference(table_config, batch_data: List[tuple]):
 
 
 def _write_table_result(table_res_dict, html_code):
-    if html_code and '<table>' in html_code and '</table>' in html_code:
-        start = html_code.find('<table>')
-        end = html_code.rfind('</table>') + len('</table>')
-        html = html_code[start:end]
-        repaired = _native_paragraph_repair(table_res_dict, html)
-        method = 'native_paragraph'
-        if repaired is None:
-            repaired = _native_shallow_grid_repair(table_res_dict, html)
-            method = 'native_shallow_grid'
-        if repaired is None:
-            repaired = _native_line_grid_repair(table_res_dict, html)
-            method = 'native_line_grid'
-        if repaired is None:
-            repaired = _native_row_start_grid_repair(table_res_dict, html)
-            method = 'native_row_start_grid'
-        if repaired is None:
-            repaired = _native_vertical_text_repair(table_res_dict, html)
-            method = 'native_vertical_text'
-        if repaired is None:
-            repaired = _native_vertical_table_repair(table_res_dict, html)
-            method = 'native_vertical_table'
-        if repaired is None:
-            repaired = _native_text_grid_repair(table_res_dict, html)
-            method = 'native_text_grid'
-        if repaired is not None:
-            html = repaired
-            existing = table_res_dict['table_res'].get('table_parse_method')
-            table_res_dict['table_res']['table_parse_method'] = existing or method
-            table_res_dict['table_res']['rule_table_score'] = 1.0
+    from ...model.table.fallback import TextFallback
+
+    text_fallback = isinstance(html_code, TextFallback)
+    if text_fallback or (html_code and '<table>' in html_code and '</table>' in html_code):
+        if text_fallback:
+            html = str(html_code)
+            table_res_dict['table_res']['text_fallback'] = True
+        else:
+            start = html_code.find('<table>')
+            end = html_code.rfind('</table>') + len('</table>')
+            html = html_code[start:end]
+            repaired = _native_paragraph_repair(table_res_dict, html)
+            method = 'native_paragraph'
+            if repaired is None:
+                repaired = _native_shallow_grid_repair(table_res_dict, html)
+                method = 'native_shallow_grid'
+            if repaired is None:
+                repaired = _native_line_grid_repair(table_res_dict, html)
+                method = 'native_line_grid'
+            if repaired is None:
+                repaired = _native_row_start_grid_repair(table_res_dict, html)
+                method = 'native_row_start_grid'
+            if repaired is None:
+                repaired = _native_vertical_text_repair(table_res_dict, html)
+                method = 'native_vertical_text'
+            if repaired is None:
+                repaired = _native_vertical_table_repair(table_res_dict, html)
+                method = 'native_vertical_table'
+            if repaired is None:
+                repaired = _native_text_grid_repair(table_res_dict, html)
+                method = 'native_text_grid'
+            if repaired is not None:
+                html = repaired
+                existing = table_res_dict['table_res'].get('table_parse_method')
+                table_res_dict['table_res']['table_parse_method'] = existing or method
+                table_res_dict['table_res']['rule_table_score'] = 1.0
         table_res_dict['table_res']['html'] = html
+        scale = table_res_dict.pop('_table_scale', None) or 1
+        img_boxes = table_res_dict.pop('_table_img_boxes', None) or []
+        formula_boxes = [
+            t['bbox'] for t in table_res_dict.get('single_page_mfdetrec_res', []) + table_res_dict.get('checkbox_res', [])
+            if 'bbox' in t
+        ]
+        if formula_boxes:
+            table_res_dict['table_res']['formula_boxes'] = [
+                [int(coord / scale) for coord in bbox] for bbox in formula_boxes
+            ]
+        if img_boxes:
+            table_res_dict['table_res']['img_boxes'] = img_boxes
         return True
+    table_res_dict.pop('_table_scale', None)
+    table_res_dict.pop('_table_img_boxes', None)
     logger.warning('table recognition processing fails')
     return False
 

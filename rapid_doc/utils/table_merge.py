@@ -1242,10 +1242,16 @@ def drop_empty_table_blocks(pdf_info):
                     kept.append(block)
                     continue
                 html_code = ""
+                preserve = False
                 for sub in block.get("blocks", []):
                     for line in sub.get("lines", []):
                         for span in line.get("spans", []):
                             html_code += span.get("html", "") or ""
+                            if span.get("disabled_mode") or span.get("image_path"):
+                                preserve = True
+                if preserve:
+                    kept.append(block)
+                    continue
                 if not html_code.strip():
                     continue
                 soup = BeautifulSoup(html_code, "html.parser")

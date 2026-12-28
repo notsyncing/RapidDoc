@@ -19,6 +19,7 @@ class RapidFormula:
 
         cfg.engine_type = EngineType(cfg.engine_type)
         cfg.model_type = ModelType(cfg.model_type)
+        self.model_type = cfg.model_type
         if cfg.model_type == ModelType.RAPID_FORMULA_PDF:
             raise ValueError(
                 "rapid_formula_pdf requires PDF glyphs. Use RapidDoc with "
@@ -41,6 +42,11 @@ class RapidFormula:
         # Start large crops early and restore the caller's order below.
         worker = getattr(getattr(self, "session", None), "decoder_worker", None)
         order = list(range(len(img_contents)))
+        if self.model_type == ModelType.RAPID_FORMULA_M:
+            # The RapidFormula-M ONNX graph has a fixed batch dimension of 1;
+            # larger batches concatenate multiple crops and fail input-shape
+            # validation (or return only the first row on sycl-infer).
+            batch_size = 1
         if batch_size is None:
             batch_size = getattr(worker, "default_batch_size", 1)
         if getattr(worker, "supports_batch", False) is True:

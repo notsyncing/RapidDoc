@@ -168,8 +168,8 @@ class TableTransformerRecognition:
         cfg["engine_type"] = cfg.get("engine_type") or EngineType.ONNXRUNTIME
         if isinstance(cfg["engine_type"], str):
             cfg["engine_type"] = EngineType(cfg["engine_type"])
-        if cfg["engine_type"] != EngineType.ONNXRUNTIME:
-            raise ValueError("Table Transformer currently supports ONNXRUNTIME only")
+        if cfg["engine_type"] not in (EngineType.ONNXRUNTIME, EngineType.SYCL_INFER):
+            raise ValueError("Table Transformer currently supports ONNXRUNTIME or sycl_infer only")
         self.session = get_engine(cfg["engine_type"])(cfg)
         if self.session.get_output_names() != ["logits", "pred_boxes"]:
             raise ValueError("Use scripts/export_table_transformer.py to export the Table Transformer model")

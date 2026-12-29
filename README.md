@@ -238,7 +238,7 @@ layout 16 在 600348 / 600275 / 601857 上的 Markdown md5 相同。17 页 60034
 `二、主要财务数据` 的顺序一致。
 
 0.9.15 回归（2026-12-29，测试机 192.168.1.165，单 A770，`GPU.0`，随仓库的
-`sycl-infer` wheel `0.1.0+82491d3`）：`error_pdfs` 现有 **38 份文档（6157 页）
+`sycl-infer` wheel `0.1.0+0ecb092`）：`error_pdfs` 现有 **38 份文档（6157 页）
 全部通过**，6 个文档并发，总耗时 **2406.0 s**；日志中所有 `Using engine_name`
 均为 `sycl_infer`（244 次模型加载）。默认管线模型 `PP-DocLayoutV4`、OCR
 检测/识别（`PP-OCRv6`）、`RapidFormula-M`、`LynxTSR` 均通过 sycl-infer 运行，
@@ -253,7 +253,9 @@ Loop `Size`/`ReduceMax` 以及标量 `Where` 在加载时由
 `PP-DocLayout-M/S`（`NonMaxSuppression`）、`PP-FormulaNet-Plus-L`（`Pad`）与
 `Table Transformer`（`Sin`/`Cos`）；同时修复了配套的整数 `TopK`、
 整数 `ConstantOfShape`、`Expand` 广播形状、浮点 `CumSum` 以及 Loop 子图
-外部别名解析。上述变体均已通过 sycl-infer 管线验证。
+外部别名解析。上述变体均已通过 sycl-infer 管线验证。批量生产路径已优化：
+`Pad` 的 rank 1-4 常量快路径消除逐元素除法（`[32,48,48,768]` 约 5x 提升），
+批量 `NonMaxSuppression` 跳过 host 输入上传并并行选择 `(batch, class)`。
 
 17 页 600348（warm）的阶段拆分：OCR rec **154 ms/page**（原 625）、OCR det
 **241**（原 613）、layout **115**（原 306）、table **214**（原 296）、

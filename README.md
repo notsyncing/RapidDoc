@@ -237,18 +237,23 @@ layout 16 在 600348 / 600275 / 601857 上的 Markdown md5 相同。17 页 60034
 的首屏输出已和 PDF 对照：标题、`一、重要提示`、两张表格和
 `二、主要财务数据` 的顺序一致。
 
-0.9.15 回归（2026-12-28，测试机 192.168.1.165，单 A770，`GPU.0`，随仓库的
-`sycl-infer` wheel）：`error_pdfs` 现有 **38 份文档（6157 页）全部通过**，6 个
-文档并发，总耗时 **2415.4 s**；日志中所有 `Using engine_name` 均为
-`sycl_infer`。默认管线模型 `PP-DocLayoutV4`、OCR 检测/识别（`PP-OCRv6`）、
-`RapidFormula-M`、`LynxTSR` 均通过 sycl-infer 运行，表格同时验证了
-`SLANet-Plus`、`UNET` 与 `PaddleCls` 分类器。`RapidFormula-M` 的 FP16 权重、
+0.9.15 回归（2026-12-29，测试机 192.168.1.165，单 A770，`GPU.0`，随仓库的
+`sycl-infer` wheel `0.1.0+82491d3`）：`error_pdfs` 现有 **38 份文档（6157 页）
+全部通过**，6 个文档并发，总耗时 **2406.0 s**；日志中所有 `Using engine_name`
+均为 `sycl_infer`（244 次模型加载）。默认管线模型 `PP-DocLayoutV4`、OCR
+检测/识别（`PP-OCRv6`）、`RapidFormula-M`、`LynxTSR` 均通过 sycl-infer 运行，
+表格同时验证了 `SLANet-Plus`、`UNET` 与 `PaddleCls` 分类器。与 2026-12-28
+结果相比，正文文本一致，28 份文档仅有表格结构/单元格顺序或极少量表格 OCR
+文本差异（25 份字符多重集一致，3 份仅个位/十位字符差异），content items 与
+图片数量完全一致，无缺页或失败。`RapidFormula-M` 的 FP16 权重、
 Loop `Size`/`ReduceMax` 以及标量 `Where` 在加载时由
 `rapid_doc/model/sycl_model_preprocess.py` 转换为 executor 兼容图，不修改模型缓存。
 
-可选模型变体中，`PP-DocLayoutV2`（`GatherElements`）、`PP-DocLayout-M/S`
-（`NonMaxSuppression`）、`PP-FormulaNet-Plus-L`（`Pad`）和
-`Table Transformer`（`Sin`）仍依赖 sycl-infer ONNX executor 尚未实现的算子。
+可选模型变体所需算子已补齐：`PP-DocLayoutV2`（`GatherElements`/`Sin`/`Cos`）、
+`PP-DocLayout-M/S`（`NonMaxSuppression`）、`PP-FormulaNet-Plus-L`（`Pad`）与
+`Table Transformer`（`Sin`/`Cos`）；同时修复了配套的整数 `TopK`、
+整数 `ConstantOfShape`、`Expand` 广播形状、浮点 `CumSum` 以及 Loop 子图
+外部别名解析。上述变体均已通过 sycl-infer 管线验证。
 
 17 页 600348（warm）的阶段拆分：OCR rec **154 ms/page**（原 625）、OCR det
 **241**（原 613）、layout **115**（原 306）、table **214**（原 296）、

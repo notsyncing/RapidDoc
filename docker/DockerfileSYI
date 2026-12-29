@@ -104,29 +104,42 @@ RUN SYCL_LIB_DIR="$(python3 -c 'import pathlib, sycl_infer; print(pathlib.Path(s
     test -f /usr/local/lib/libsycl_infer_onnx.so.1
 
 # The Python wheel carries libsycl/oneDNN but not the Unified Runtime loader,
-# its Level Zero adapters or UMF, so install the matching oneAPI runtime from
-# Intel's apt repository.  This is runtime-only: no compiler toolchain, and
-# nothing is copied from the host.  The 2026.2.0 wheel's libsycl_infer_onnx.so
-# is built against oneAPI 2026.2.0 and needs its defaultAsyncHandler symbol;
-# the 2026.1.1 runtime's libsycl.so.9 does not provide it.  Pin the matching
-# 2026.2.0 runtime.  The wheel's own libsycl must win ldconfig resolution over
-# the runtime copy, hence the 00- prefix on its conf file above.
-RUN curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
-        | gpg --dearmor -o /usr/share/keyrings/oneapi-archive-keyring.gpg && \
-    echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
-        > /etc/apt/sources.list.d/oneAPI.list && \
-    apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && \
+# its Level Zero adapters or UMF, so install the matching oneAPI 2026.3.0
+# runtime.  This is runtime-only: no compiler toolchain, and nothing is copied
+# from the host.  The 2026.3.0 wheel's libsycl_infer_onnx.so is built against
+# oneAPI 2026.3.0 and UMF 1.3, so pin matching sysroot/runtime packages.
+# Intel's Packages index currently contains stanzas apt rejects; fetch the
+# pinned .debs directly (verified by SHA256) and let apt resolve Ubuntu deps.
+# The wheel's own libsycl must win ldconfig resolution over the runtime copy,
+# hence the 00- prefix on its conf file above.  ONEAPI_DEB_BASE exists so a
+# build can point at a local mirror of the same pinned debs.
+ARG ONEAPI_DEB_BASE=https://apt.repos.intel.com/oneapi/pool/main
+RUN apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && \
+    mkdir -p /tmp/oneapi-debs /tmp/oneapi-sums && cd /tmp/oneapi-debs && \
+    for item in \
+        intel-oneapi-common-licensing-2026.3-2026.3.0-102_all.deb=8677ab8ffa286075ca5c138f3aa8581332218bb14a8da4151582c89ed61cba06 \
+        intel-oneapi-common-oneapi-vars-2026.3-2026.3.0-102_all.deb=5f6bc03b434c7bea6742ea9f4dd724b5a930f62b451c807d177ce2ecfef7a71c \
+        intel-oneapi-common-vars-2026.3.0-102_all.deb=090d931efb8ce9bdd901c1e46428bc4ffc5fa647897b2ee3cf222da30e22c56a \
+        intel-oneapi-runtime-dpcpp-sycl-core-2026.3.0-625_all.deb=6b4a971567551633e4e6492c1e7fbcc0a5102a0940620d036fe58a1ab6504a60 \
+        intel-oneapi-runtime-openmp-2026.3.0-625_amd64.deb=1eeabdb5cf35dd99df63c2d8d8a26dc3bea16efc48430a9d934e9ff7cb9ebadc \
+        intel-oneapi-runtime-tbb-2023.3.0-376_amd64.deb=2326a410b0752689f40faf227e02648bb81f5e9b5ae38ba736d6f6addd398e1a \
+        intel-oneapi-runtime-tcm-1.7.0-142_amd64.deb=7938ce8c1eb1588a474dfb2a99330447c3431b280eeb8e754322945bb9c30cef \
+        intel-oneapi-tcm-1.7-1.7.0-142_amd64.deb=cf1f6771dc82522b2431d8dc9e8dfcb62e82fd1233b929f94125d6600f33f4ab \
+        intel-oneapi-umf-1.3-1.3.0-129_amd64.deb=ca78bf51acec001861cf3f17eeb09148a79e67639d74dfc79eb10ed98d9b8c54; do \
+        f="${item%%=*}"; sum="${item#*=}"; \
+        curl -fsSL --retry 5 --retry-delay 2 -o "$f" "${ONEAPI_DEB_BASE}/$f"; \
+        echo "$sum  $f" >> /tmp/oneapi-sums/SHA256SUMS; \
+    done && \
+    sha256sum -c /tmp/oneapi-sums/SHA256SUMS && \
     apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends \
-        libhwloc15 \
-        intel-oneapi-runtime-dpcpp-sycl-core=2026.2.0-863 \
-        intel-oneapi-runtime-openmp=2026.2.0-863 \
-        intel-oneapi-umf-1.2 \
-        intel-oneapi-runtime-tbb && \
+        libhwloc15 /tmp/oneapi-debs/*.deb && \
     echo /opt/intel/oneapi/redist/lib > /etc/ld.so.conf.d/oneapi-runtime.conf && \
-    echo /opt/intel/oneapi/umf/1.2/lib >> /etc/ld.so.conf.d/oneapi-runtime.conf && \
+    echo /opt/intel/oneapi/umf/1.3/lib >> /etc/ld.so.conf.d/oneapi-runtime.conf && \
     ldconfig && \
+    rm -rf /tmp/oneapi-debs /tmp/oneapi-sums && \
     apt-get clean && rm -rf /var/lib/apt/lists/* && \
-    test -f /opt/intel/oneapi/redist/lib/libur_loader.so.0
+    test -f /opt/intel/oneapi/redist/lib/libur_loader.so.0 && \
+    test -f /opt/intel/oneapi/umf/1.3/lib/libumf.so.1
 ENV UR_ADAPTERS_SEARCH_PATH=/opt/intel/oneapi/redist/lib
 
 # Install the patched rapid-doc wheel + its API extras.  onnxruntime is not
@@ -178,7 +191,6 @@ ENV RAPID_DOC_ENGINE=sycl-infer \
 ENV RAPID_DOC_LAYOUT_BATCH_SIZE=16 \
     RAPID_DOC_OCR_DET_BATCH_SIZE=32 \
     RAPID_DOC_OCR_REC_BATCH_SIZE=128 \
-    RAPID_DOC_OCR_CLS_BATCH_SIZE=32 \
     RAPID_DOC_TABLE_STRUCTURE_BATCH_SIZE=64 \
     RAPID_DOC_TABLE_REC_BATCH_SIZE=32 \
     RAPID_DOC_TABLE_CLS_BATCH_SIZE=32 \
